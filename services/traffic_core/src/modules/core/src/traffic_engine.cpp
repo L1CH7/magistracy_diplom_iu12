@@ -86,6 +86,7 @@ TrafficEngine::Init(const std::string &data_path) {
   size_t n_edges = static_cast<size_t>(router_manager_.num_edges());
   live_edge_volumes_.assign(n_edges, 0);
   max_live_volumes_.assign(n_edges, 0);
+  router_manager_.SetLiveVolumes(live_edge_volumes_.data(), asf_);
   edge_lengths_cache_.resize(n_edges);
   queue_edge_volumes_ = std::make_unique<std::atomic<uint32_t>[]>(n_edges);
   for (size_t i = 0; i < n_edges; ++i) {
@@ -95,10 +96,19 @@ TrafficEngine::Init(const std::string &data_path) {
   }
 
   if (router_manager_.get_geometry_store()) {
-    hub_scenario_mgr_.LoadConfig(
-        data_path + "/../configs/simulation/scenario.yaml",
+    std::string sc_path = data_path + "/../configs/simulation/scenario.yaml";
+    if (!std::filesystem::exists(sc_path)) {
+      sc_path = "/home/lich/dev/bmstu/diplom-iu12/magistracy-diplom-iu12/configs/simulation/scenario.yaml";
+    }
+    bool loaded = hub_scenario_mgr_.LoadConfig(
+        sc_path,
         router_manager_.get_geometry_store(),
         static_cast<uint32_t>(router_manager_.num_edges()));
+    if (!loaded) {
+      std::cerr << " [TrafficEngine] ВНИМАНИЕ: Сценарий " << sc_path << " НЕ загрузился!" << std::endl;
+    } else {
+      std::cout << " [TrafficEngine] Сценарий " << sc_path << " успешно загружен (суточный профиль активен)." << std::endl;
+    }
   }
 
   return {};
@@ -147,6 +157,7 @@ void TrafficEngine::ResetState() {
   total_spawns_.store(0);
   tti_count_.store(0);
   tti_sum_ = 0.0;
+  planned_vs_actual_sum_ = 0.0;
   current_sim_time_ = 0.0f;
   last_mpr_tick_sim_sec_ = 0;
 
@@ -160,6 +171,7 @@ void TrafficEngine::ResetState() {
   std::fill(agent_pool_.status.begin(), agent_pool_.status.end(), data_provider::AgentStatus::INACTIVE);
   std::fill(agent_pool_.in_queue.begin(), agent_pool_.in_queue.end(), 0);
   std::fill(trip_free_flow_sec_.begin(), trip_free_flow_sec_.end(), 0.0f);
+  std::fill(trip_planned_sec_.begin(), trip_planned_sec_.end(), 0.0f);
   std::fill(trip_spawn_sim_time_.begin(), trip_spawn_sim_time_.end(), 0.0f);
 
   if (num_agents_ > 0) {
@@ -182,6 +194,7 @@ void TrafficEngine::SpawnAgents(uint32_t num_agents, uint16_t asf,
   ResetState();
   num_agents_ = num_agents;
   asf_ = asf;
+  router_manager_.SetLiveVolumes(live_edge_volumes_.data(), asf_);
 
   std::vector<RouteRequest> initial_requests;
 
@@ -194,6 +207,7 @@ void TrafficEngine::SpawnAgents(uint32_t num_agents, uint16_t asf,
 
   // Allocate per-agent trip tracking buffers
   trip_free_flow_sec_.assign(num_agents, 0.0f);
+  trip_planned_sec_.assign(num_agents, 0.0f);
   trip_spawn_sim_time_.assign(num_agents, 0.0f);
 
   // Send initial paths computation
@@ -217,6 +231,7 @@ void TrafficEngine::Warmup(const std::atomic<bool> *abort_flag) {
     HandleResponses();
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
+  router_manager_.UpdateOracleField(static_cast<uint32_t>(current_sim_time_));
 }
 
 void TrafficEngine::Warmup(uint32_t num_agents,
@@ -316,14 +331,18 @@ void TrafficEngine::Step(float dt) {
     // Process completed agents for TTI calculation
     if (!completed_agents_buf.empty()) {
       double local_tti_sum = 0.0;
+      double local_pva_sum = 0.0;
       uint32_t local_tti_count = 0;
 
       for (uint32_t agent_id : completed_agents_buf) {
         float free_flow = trip_free_flow_sec_[agent_id];
+        float planned = trip_planned_sec_[agent_id];
         float real_time = current_sim_time_ - trip_spawn_sim_time_[agent_id];
 
         if (free_flow > 1.0f && real_time > 1.0f) {
           local_tti_sum += static_cast<double>(real_time / free_flow);
+          float p_denom = (planned > 1.0f) ? planned : free_flow;
+          local_pva_sum += static_cast<double>(real_time / p_denom);
           local_tti_count++;
         }
       }
@@ -333,6 +352,7 @@ void TrafficEngine::Step(float dt) {
         // Simple non-atomic sum since this is the only writer thread (engine
         // step)
         tti_sum_ += local_tti_sum;
+        planned_vs_actual_sum_ += local_pva_sum;
       }
       completed_agents_buf.clear();
     }
@@ -358,6 +378,12 @@ void TrafficEngine::Step(float dt) {
     float accel = target_accel_.load();
     int reroute_tokens =
         std::max(1, static_cast<int>(4000.0f / (25.0f * (accel / 10.0f))));
+    // При активном Оракуле Поля (23-45 мкс/маршрут) роутер имеет 30-кратный запас пропускной способности,
+    // поэтому фиксируем инвариантную к ускорению квоту (64 токена на 1 модельную секунду),
+    // чтобы траектория симуляции на 60x-300x не зависела от выбранного ускорения такта.
+    if (router_manager_.IsUsingOracle()) {
+      reroute_tokens = 64;
+    }
 
     mpr_requests_buffer_.clear();
     mpr_engine_->Tick(last_mpr_tick_sim_sec_, agent_pool_, route_arena_,
@@ -365,13 +391,15 @@ void TrafficEngine::Step(float dt) {
 
     if (!mpr_requests_buffer_.empty()) {
       if constexpr (ROUTER_TRAFFIC_ENABLED) {
-        auto vol_mgr = router_manager_.get_volume_manager();
-        if (vol_mgr) {
-          for (const auto &req : mpr_requests_buffer_) {
-            auto path = route_arena_.GetRoute(req.agent_id);
-            auto etas = route_arena_.GetEtas(req.agent_id);
-            if (!path.empty())
-              vol_mgr->unbook_route(path, etas, asf_);
+        if (!router_manager_.IsUsingOracle()) {
+          auto vol_mgr = router_manager_.get_volume_manager();
+          if (vol_mgr) {
+            for (const auto &req : mpr_requests_buffer_) {
+              auto path = route_arena_.GetRoute(req.agent_id);
+              auto etas = route_arena_.GetEtas(req.agent_id);
+              if (!path.empty())
+                vol_mgr->unbook_route(path, etas, asf_);
+            }
           }
         }
       }
@@ -385,6 +413,13 @@ void TrafficEngine::Step(float dt) {
     if (vol_mgr) {
       vol_mgr->advance_time(static_cast<uint32_t>(old_sim_time),
                             static_cast<uint32_t>(current_sim_time_));
+    }
+    // Плавное скользящее обновление 3D-поля потенциалов оракула (по 64 зоны каждые 120 модельных секунд)
+    uint32_t old_slot_120 = static_cast<uint32_t>(old_sim_time) / 120;
+    uint32_t new_slot_120 = static_cast<uint32_t>(current_sim_time_) / 120;
+    if (new_slot_120 > old_slot_120 && router_manager_.IsUsingOracle()) {
+      int chunk_idx = static_cast<int>(new_slot_120 % 8);
+      router_manager_.UpdateOracleFieldChunk(chunk_idx * 64, 64, static_cast<uint32_t>(current_sim_time_));
     }
   }
 
@@ -424,6 +459,7 @@ void TrafficEngine::Step(float dt) {
           // Сброс эталонного времени свободного потока.
           // Без этого is_initial_spawn=false и HandleResponses выбросит маршрут как несоответствующий reroute.
           trip_free_flow_sec_[i] = 0.0f;
+          trip_planned_sec_[i] = 0.0f;
           trip_spawn_sim_time_[i] = current_sim_time_;
 
           float length = edge_lengths_cache_.empty()
@@ -460,13 +496,15 @@ void TrafficEngine::Step(float dt) {
   }
   if (!mpr_requests_buffer_.empty()) {
     if constexpr (ROUTER_TRAFFIC_ENABLED) {
-      auto vol_mgr = router_manager_.get_volume_manager();
-      if (vol_mgr) {
-        for (const auto &req : mpr_requests_buffer_) {
-          auto path = route_arena_.GetRoute(req.agent_id);
-          auto etas = route_arena_.GetEtas(req.agent_id);
-          if (!path.empty())
-            vol_mgr->unbook_route(path, etas, asf_);
+      if (!router_manager_.IsUsingOracle()) {
+        auto vol_mgr = router_manager_.get_volume_manager();
+        if (vol_mgr) {
+          for (const auto &req : mpr_requests_buffer_) {
+            auto path = route_arena_.GetRoute(req.agent_id);
+            auto etas = route_arena_.GetEtas(req.agent_id);
+            if (!path.empty())
+              vol_mgr->unbook_route(path, etas, asf_);
+          }
         }
       }
     }
@@ -687,13 +725,15 @@ void TrafficEngine::HandleResponses() {
         agent_pool_.is_waiting_route[r.agent_id] = 0;
 
         if constexpr (ROUTER_TRAFFIC_ENABLED) {
-          auto vol_mgr = router_manager_.get_volume_manager();
-          if (vol_mgr) {
-            // Unbook old route first
-            auto old_path = route_arena_.GetRoute(r.agent_id);
-            auto old_etas = route_arena_.GetEtas(r.agent_id);
-            if (!old_path.empty()) {
-              vol_mgr->unbook_route(old_path, old_etas, asf_);
+          if (!router_manager_.IsUsingOracle()) {
+            auto vol_mgr = router_manager_.get_volume_manager();
+            if (vol_mgr) {
+              // Unbook old route first
+              auto old_path = route_arena_.GetRoute(r.agent_id);
+              auto old_etas = route_arena_.GetEtas(r.agent_id);
+              if (!old_path.empty()) {
+                vol_mgr->unbook_route(old_path, old_etas, asf_);
+              }
             }
           }
         }
@@ -741,15 +781,22 @@ void TrafficEngine::HandleResponses() {
           if (free_flow_sec < 0.1f)
             free_flow_sec = 0.1f;
           trip_free_flow_sec_[r.agent_id] = free_flow_sec;
+          float planned_sec = free_flow_sec;
+          if (r.path_len > 1 && r.edge_etas_sec[r.path_len - 1] > r.edge_etas_sec[0]) {
+            planned_sec = static_cast<float>(r.edge_etas_sec[r.path_len - 1] - r.edge_etas_sec[0]);
+          }
+          trip_planned_sec_[r.agent_id] = std::max(free_flow_sec, planned_sec);
           trip_spawn_sim_time_[r.agent_id] = current_sim_time_;
         }
 
         if constexpr (ROUTER_TRAFFIC_ENABLED) {
-          auto vol_mgr = router_manager_.get_volume_manager();
-          if (vol_mgr) {
-            vol_mgr->book_route(route_arena_.GetRoute(r.agent_id),
-                                route_arena_.GetEtas(r.agent_id),
-                                asf_ /* weight */);
+          if (!router_manager_.IsUsingOracle()) {
+            auto vol_mgr = router_manager_.get_volume_manager();
+            if (vol_mgr) {
+              vol_mgr->book_route(route_arena_.GetRoute(r.agent_id),
+                                  route_arena_.GetEtas(r.agent_id),
+                                  asf_ /* weight */);
+            }
           }
         }
 
@@ -799,6 +846,7 @@ void TrafficEngine::HandleResponses() {
         // Маршрут не найден. Агент остается мертвым (или становится им) и ждет
         // квоту на респавн
         agent_pool_.status[r.agent_id] = data_provider::AgentStatus::INACTIVE;
+        agent_pool_.is_waiting_route[r.agent_id] = 0;
       }
     }
   }

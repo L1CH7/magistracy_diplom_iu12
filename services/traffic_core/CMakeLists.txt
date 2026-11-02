@@ -29,6 +29,9 @@ if(TARGET PkgConfig::ZMQ AND NOT TARGET ZMQ::ZMQ)
     add_library(ZMQ::ZMQ ALIAS PkgConfig::ZMQ)
 endif()
 
+# OpenMP for parallel computing
+find_package(OpenMP REQUIRED)
+
 # ============================
 # MODULES (Архитектура системы)
 # ============================
@@ -61,7 +64,10 @@ target_link_libraries(traffic_core PRIVATE
 # ============================
 # EXECUTABLE: GRAPH BUILDER (Offline)
 # ============================
-add_subdirectory(src/graph_builder)
+option(TRAFFIC_BUILD_GRAPH_BUILDER "Build graph builder utility" OFF)
+if(TRAFFIC_BUILD_GRAPH_BUILDER)
+    add_subdirectory(src/graph_builder)
+endif()
 
 
 # ============================

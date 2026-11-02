@@ -52,6 +52,21 @@ std::expected<void, std::string> RouterManager::LoadGraphs(const std::string& da
     volume_manager_ = std::make_unique<traffic::router::control::VolumeManager>(num_nodes);
     std::cout << " Done." << std::endl;
 
+    // Инициализация оракула потенциальных полей (DSO), если файлы топологических зон присутствуют
+    namespace fs = std::filesystem;
+    auto zl_path = fs::path(data_dir) / "zone_labels.bin";
+    auto rev_path = fs::path(data_dir) / "csr_rev.bin";
+    if (fs::exists(zl_path) && fs::exists(rev_path)) {
+        std::cout << " [Oracle] Инициализация оракула системного оптимума..." << std::flush;
+        oracle_router_ = std::make_unique<compute::OracleFieldRouter>();
+        if (oracle_router_->Init(data_dir, mapped_graph_.view, num_nodes, get_landmarks_ptr(), get_edge_attributes_ptr())) {
+            std::cout << " Успешно активирован." << std::endl;
+        } else {
+            std::cout << " Сбой инициализации, фоллбэк на классический ALT." << std::endl;
+            oracle_router_.reset();
+        }
+    }
+
     return {};
 }
 

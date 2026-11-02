@@ -105,6 +105,12 @@ public:
         return last_valid_tti_;
     }
     uint64_t GetTTISampleCount() const { return tti_count_.load(); }
+    float GetPlannedVsActualRatio() const
+    {
+        uint64_t cnt = tti_count_.load( std::memory_order_relaxed );
+        if( cnt > 0 ) return static_cast<float>( planned_vs_actual_sum_ / static_cast<double>( cnt ) );
+        return 1.0f;
+    }
     float GetCurrentSimTime() const { return current_sim_time_; }
     const std::vector< uint32_t >& GetMaxLiveVolumes() const { return max_live_volumes_; }
     const uint32_t* GetLiveVolumes() const { return live_edge_volumes_.data(); }
@@ -129,6 +135,7 @@ public:
     void ResetTTICounters()
     {
         tti_sum_ = 0.0;
+        planned_vs_actual_sum_ = 0.0;
         tti_count_.store( 0, std::memory_order_relaxed );
     }
 
@@ -192,10 +199,12 @@ private:
     // read from daemon thread only during STATS command (rare, acceptable torn read for diagnostics)
     std::atomic< uint64_t > tti_count_{ 0 };
     double                  tti_sum_{ 0.0 };
+    double                  planned_vs_actual_sum_{ 0.0 };
     mutable float           last_valid_tti_{ 1.0f };
 
     // Per-agent free-flow trip cost (set on first successful route, used on trip completion for TTI)
     std::vector< float > trip_free_flow_sec_;
+    std::vector< float > trip_planned_sec_;
     std::vector< float > trip_spawn_sim_time_;
 
     // Telemetry & Throttling

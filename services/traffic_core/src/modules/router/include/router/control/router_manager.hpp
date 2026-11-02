@@ -2,6 +2,7 @@
 
 #include "common/graph_types.hpp"
 #include "router/compute/td_alt_router.hpp"
+#include "router/compute/oracle_field_router.hpp"
 #include "router/control/graph_loader.hpp"
 #include "router/control/volume_manager.hpp"
 #include "common/mmap_region.hpp"
@@ -48,6 +49,19 @@ public:
 
         if (start_node >= num_nodes || target_node >= num_nodes) {
             return std::unexpected<std::string>(std::format("Node out of bounds: max {}", num_nodes));
+        }
+
+        // Приоритетная маршрутизация по 3D-полю потенциалов оракула (DSO)
+        if (use_oracle_ && oracle_router_ && oracle_router_->IsInitialized()) {
+            const auto* buckets = volume_manager_ ? volume_manager_->data() : nullptr;
+            const auto* k_magic_ptr = mapped_graph_.kmagic_region ? 
+                static_cast<const traffic::PenaltyScale*>(mapped_graph_.kmagic_region->data()) : nullptr;
+            auto result = oracle_router_->Route<TrafficEnabled, ProfileEnabled>(
+                start_node, target_node, start_time, buckets, k_magic_ptr);
+            if (result.total_weight != traffic::INF_WEIGHT || start_node == target_node) {
+                return result;
+            }
+            // При отсутствии пути через поле Вороного плавный fallback на эталонный TD-ALT A*
         }
 
         // Thread-local изоляция A* для конкурентных запросов
@@ -254,6 +268,30 @@ public:
         return {};
     }
 
+    void SetUseOracle(bool enabled) noexcept { use_oracle_ = enabled; }
+    [[nodiscard]] bool IsUsingOracle() const noexcept { return use_oracle_ && oracle_router_ && oracle_router_->IsInitialized(); }
+    [[nodiscard]] compute::OracleFieldRouter* GetOracleRouter() noexcept { return oracle_router_.get(); }
+
+    void SetLiveVolumes(const uint32_t* live_volumes, uint16_t asf = 1) noexcept {
+        if (oracle_router_) {
+            oracle_router_->SetLiveVolumes(live_volumes, asf);
+        }
+    }
+
+    void UpdateOracleField(uint32_t current_sim_time = 0) noexcept {
+        if (use_oracle_ && oracle_router_ && oracle_router_->IsInitialized()) {
+            const auto* buckets = volume_manager_ ? volume_manager_->data() : nullptr;
+            oracle_router_->UpdatePotentialField(buckets, get_kmagic_ptr(), current_sim_time);
+        }
+    }
+
+    void UpdateOracleFieldChunk(int start_zone, int zone_count, uint32_t current_sim_time = 0) noexcept {
+        if (use_oracle_ && oracle_router_ && oracle_router_->IsInitialized()) {
+            const auto* buckets = volume_manager_ ? volume_manager_->data() : nullptr;
+            oracle_router_->UpdatePotentialFieldChunk(start_zone, zone_count, buckets, get_kmagic_ptr(), current_sim_time);
+        }
+    }
+
 private:
     // Вычисляет длину ребра в метрах на основе его реальной геометрии
     float CalculateEdgeLength(traffic::EdgeID edge_id) const;
@@ -263,6 +301,8 @@ private:
     MappedGraph mapped_graph_;
     std::unique_ptr<traffic::common::SpatialGrid> spatial_grid_;
     std::unique_ptr<traffic::router::control::VolumeManager> volume_manager_;
+    std::unique_ptr<compute::OracleFieldRouter> oracle_router_;
+    bool use_oracle_{ true };
 };
 
 } // namespace traffic::router::control
