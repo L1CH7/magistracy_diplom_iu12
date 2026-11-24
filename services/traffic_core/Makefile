@@ -60,15 +60,6 @@ throughput-bench:
 			--affinity $(AFFINITY) \
 			--avoid-os $(AVOID_OS)
 
-pq-bench: build-builder
-	docker run --rm --init --network host \
-		$(BUILDER_IMAGE) taskset -c 0 /app/services/traffic_core/build/pq_benchmark
-
-pq-comparison: build-builder
-	docker run --rm --init --network host \
-		-v $(DATA_VOLUME):/app/data \
-		$(BUILDER_IMAGE) taskset -c 0 /app/services/traffic_core/build/router_pq_comparison --data /app/data
-
 algorithms-comparison: build-builder
 	@mkdir -p $(shell realpath ../..)/benchmarks/traffic-core/stats
 	docker run --rm --init --network host \
