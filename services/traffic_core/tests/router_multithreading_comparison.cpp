@@ -12,7 +12,6 @@
 
 #include "router/control/router_manager.hpp"
 #include "router/compute/td_alt_router.hpp"
-#include "router/compute/advanced_pqs.hpp"
 
 using namespace traffic;
 using namespace traffic::router::compute;
@@ -40,7 +39,7 @@ void RoutingWorker(
     WorkerResult& result
 ) {
     // Thread-local Router instance to guarantee zero data sharing/contention in memory
-    using RouterT = TdAltRouter<Strict4AryHeap>;
+    using RouterT = TdAltRouter<>;
     RouterT router_instance(view, num_nodes);
 
     if (g_landmarks) {
@@ -50,7 +49,7 @@ void RoutingWorker(
     auto start_time = std::chrono::high_resolution_clock::now();
 
     for (const auto& task : task_slice) {
-        auto route_res = router_instance.template Route<false, false>(task.source, task.target);
+        auto route_res = router_instance.template RouteFreeFlow<false>(task.source, task.target);
         result.completed_tasks++;
     }
 

@@ -18,10 +18,6 @@ RUN apt-get update && apt-get install -y \
     ccache \
     && rm -rf /var/lib/apt/lists/*
 
-# Устанавливаем Rust (nightly-версию) для компиляции SimdQuickHeap
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain nightly
-ENV PATH="/root/.cargo/bin:${PATH}"
-
 WORKDIR /app
 COPY services/traffic_core /app/services/traffic_core
 

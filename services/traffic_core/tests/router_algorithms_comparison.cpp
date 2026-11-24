@@ -224,7 +224,7 @@ RunBenchmarkSuite(const std::string &algo_name, const std::string &pq_name,
         QueueMetrics::Reset();
 
         auto start = std::chrono::high_resolution_clock::now();
-        auto route_res = router_instance.template Route<false, true>(
+        auto route_res = router_instance.template RouteFreeFlow<true>(
             tasks[i].source, tasks[i].target);
         auto end = std::chrono::high_resolution_clock::now();
 
@@ -421,14 +421,6 @@ void RunAStarWeightSuite(GraphView view, NodeID num_nodes,
                 view, num_nodes, manager.get_geometry_store()),
             InstrumentedQueue<SafeRadixHeap>(), "A-Star " + weight_str,
             "radix");
-  run_suite(AStarRouter<InstrumentedQueue<QuickHeapQueue>, Num, Den>(
-                view, num_nodes, manager.get_geometry_store()),
-            InstrumentedQueue<QuickHeapQueue>(), "A-Star " + weight_str,
-            "quickheap");
-  run_suite(AStarRouter<InstrumentedQueue<SimdQuickHeapQueue>, Num, Den>(
-                view, num_nodes, manager.get_geometry_store()),
-            InstrumentedQueue<SimdQuickHeapQueue>(), "A-Star " + weight_str,
-            "simd_quickheap_cpp");
 }
 
 template <uint32_t Num, uint32_t Den, typename RunSuiteType>
@@ -459,12 +451,6 @@ void RunAltWeightSuite(GraphView view, NodeID num_nodes,
   run_suite(
       TdAltRouter<InstrumentedQueue<SafeRadixHeap>, Num, Den>(view, num_nodes),
       InstrumentedQueue<SafeRadixHeap>(), "ALT " + weight_str, "radix");
-  run_suite(
-      TdAltRouter<InstrumentedQueue<QuickHeapQueue>, Num, Den>(view, num_nodes),
-      InstrumentedQueue<QuickHeapQueue>(), "ALT " + weight_str, "quickheap");
-  run_suite(
-      TdAltRouter<InstrumentedQueue<SimdQuickHeapQueue>, Num, Den>(view, num_nodes),
-      InstrumentedQueue<SimdQuickHeapQueue>(), "ALT " + weight_str, "simd_quickheap_cpp");
 }
 
 int main(int argc, char **argv) {
@@ -541,10 +527,6 @@ int main(int argc, char **argv) {
       InstrumentedQueue<DeltaBucketQueue<4>>(), "Dijkstra", "bucket");
   run_suite(DijkstraRouter<InstrumentedQueue<SafeRadixHeap>>(view, num_nodes),
             InstrumentedQueue<SafeRadixHeap>(), "Dijkstra", "radix");
-  run_suite(DijkstraRouter<InstrumentedQueue<QuickHeapQueue>>(view, num_nodes),
-            InstrumentedQueue<QuickHeapQueue>(), "Dijkstra", "quickheap");
-  run_suite(DijkstraRouter<InstrumentedQueue<SimdQuickHeapQueue>>(view, num_nodes),
-            InstrumentedQueue<SimdQuickHeapQueue>(), "Dijkstra", "simd_quickheap_cpp");
   */
 
   // 2. BI-DIRECTIONAL DIJKSTRA (Исключено из запусков тестов по требованию)
