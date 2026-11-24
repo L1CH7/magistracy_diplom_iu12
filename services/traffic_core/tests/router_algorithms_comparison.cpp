@@ -224,7 +224,7 @@ RunBenchmarkSuite(const std::string &algo_name, const std::string &pq_name,
         QueueMetrics::Reset();
 
         auto start = std::chrono::high_resolution_clock::now();
-        auto route_res = router_instance.template RouteFreeFlow<true>(
+        auto route_res = router_instance.template Route<false, true>(
             tasks[i].source, tasks[i].target);
         auto end = std::chrono::high_resolution_clock::now();
 

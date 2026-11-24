@@ -49,7 +49,7 @@ void RoutingWorker(
     auto start_time = std::chrono::high_resolution_clock::now();
 
     for (const auto& task : task_slice) {
-        auto route_res = router_instance.template RouteFreeFlow<false>(task.source, task.target);
+        auto route_res = router_instance.template Route<false, false>(task.source, task.target);
         result.completed_tasks++;
     }
 
