@@ -7,6 +7,10 @@
 #include <cassert>
 #include <cstring>
 #include <bit>
+#include <limits>
+#include <memory>
+#include <new>
+#include <stdexcept>
 #include <vector>
 #include "common/graph_types.hpp"
 #include "router/compute/priority_queue.hpp"
@@ -78,14 +82,40 @@ public:
 
     void reserve(size_t cap) {
         if (cap <= cap_) return;
-        if (raw_w_) std::free(raw_w_);
-        if (raw_e_) std::free(raw_e_);
-        cap_ = (cap + 31) & ~31;
-        raw_w_ = static_cast<traffic::PathWeight*>(std::aligned_alloc(64, (cap_ + WEIGHT_OFFSET + 64) * 4));
-        raw_e_ = static_cast<traffic::PQElement*>(std::aligned_alloc(64, (cap_ + ELEMENT_OFFSET + 64) * 8));
+        constexpr size_t alignment = 64;
+        constexpr size_t tail = 64;
+        constexpr size_t max_size = std::numeric_limits<size_t>::max();
+        if (cap > std::numeric_limits<uint32_t>::max() - 31 || cap > max_size - 31) {
+            throw std::length_error("Непредставимая ёмкость очереди");
+        }
+        const size_t rounded_cap = (cap + 31) & ~size_t{31};
+        const auto aligned_bytes = [=](size_t offset, size_t item_size) {
+            if (rounded_cap > max_size - offset - tail) {
+                throw std::length_error("Непредставимый размер очереди");
+            }
+            const size_t count = rounded_cap + offset + tail;
+            if (count > (max_size - (alignment - 1)) / item_size) {
+                throw std::length_error("Непредставимый размер очереди");
+            }
+            return (count * item_size + (alignment - 1)) & ~(alignment - 1);
+        };
+        const size_t weight_bytes = aligned_bytes(WEIGHT_OFFSET, sizeof(traffic::PathWeight));
+        const size_t element_bytes = aligned_bytes(ELEMENT_OFFSET, sizeof(traffic::PQElement));
+        // До двух успешных выделений действующая очередь не меняется.
+        std::unique_ptr<void, decltype(&std::free)> new_weights(
+            std::aligned_alloc(alignment, weight_bytes), &std::free);
+        if (!new_weights) throw std::bad_alloc();
+        std::unique_ptr<void, decltype(&std::free)> new_elements(
+            std::aligned_alloc(alignment, element_bytes), &std::free);
+        if (!new_elements) throw std::bad_alloc();
+        std::free(raw_w_);
+        std::free(raw_e_);
+        cap_ = static_cast<uint32_t>(rounded_cap);
+        raw_w_ = static_cast<traffic::PathWeight*>(new_weights.release());
+        raw_e_ = static_cast<traffic::PQElement*>(new_elements.release());
         weights_ = raw_w_ + WEIGHT_OFFSET;
         elements_ = raw_e_ + ELEMENT_OFFSET;
-        std::fill(raw_w_, raw_w_ + cap_ + WEIGHT_OFFSET + 64, 0xFFFFFFFF);
+        std::fill(raw_w_, raw_w_ + rounded_cap + WEIGHT_OFFSET + tail, 0xFFFFFFFF);
         size_ = 0;
     }
     inline void clear() noexcept {
