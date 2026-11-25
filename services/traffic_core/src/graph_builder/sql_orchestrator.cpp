@@ -159,8 +159,9 @@ std::expected<void, std::string> SqlOrchestrator::GridNoding()
         std::println( "   Noding Grid: {}x{} = {} tiles (Concurrent workers: {})",
                       grid_x, grid_y, grid_x * grid_y, num_workers );
 
-        traffic::core::ThreadPool pool( num_workers );
         std::atomic<int> done{ 0 };
+        std::atomic<bool> failed{false};
+        traffic::core::ThreadPool pool( num_workers );
 
         // --- Sub-step 1/3: Task Distribution (Ordering by density) ---
         struct TileInfo { int gx, gy; int cnt; };
@@ -220,7 +221,7 @@ std::expected<void, std::string> SqlOrchestrator::GridNoding()
                 std::make_format_args( tile_xmin, tile_ymin, tile_xmax, tile_ymax ) 
             );
 
-            pool.Enqueue( [sql, &done, total, this]()
+            if (!pool.Enqueue( [sql = std::move(sql), &done, &failed, total, this]()
             {
                 try
                 {
@@ -234,12 +235,22 @@ std::expected<void, std::string> SqlOrchestrator::GridNoding()
                 }
                 catch( const std::exception & e )
                 {
+                    failed.store(true, std::memory_order_relaxed);
                     std::println( stderr, "\n[ERROR] Thread failed in GridNoding: {}", e.what() );
                 }
-            } );
+                catch (...) {
+                    failed.store(true, std::memory_order_relaxed);
+                }
+            } )) {
+                pool.WaitForAll();
+                return std::unexpected("GridNoding: не удалось поставить задачу в очередь");
+            }
         }
 
         pool.WaitForAll();
+        if (failed.load(std::memory_order_relaxed) || done.load(std::memory_order_relaxed) != total) {
+            return std::unexpected("GridNoding: не все задачи завершились успешно; индексация не начата");
+        }
         DrawProgressBar( 100, "Noding Grid Tiles Complete!" );
         std::println( "" );
 

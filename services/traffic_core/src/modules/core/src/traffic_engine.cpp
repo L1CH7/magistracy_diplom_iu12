@@ -564,17 +564,17 @@ void TrafficEngine::StartRouterWorker() {
         }
         req_batch = std::move(deduped_batch);
 
-        res_batch.resize(req_batch.size());
+        res_batch.assign(req_batch.size(), RouteResponse{});
+        size_t accepted = 0;
         for (size_t i = 0; i < req_batch.size(); ++i) {
-          router_pool_.Enqueue([this, &req = req_batch[i],
-                                &res = res_batch[i]]() {
-            // Fast lock-free pre-calculation check: abort if the request is
-            // already outdated or superseded
+          const auto& req = req_batch[i];
+          auto& res = res_batch[i];
+          // Отказ постановки, отмена или исключение сохраняют ответ этого запроса.
+          res.agent_id = req.agent_id;
+          res.epoch = req.epoch;
+          if (router_pool_.Enqueue([this, &req, &res]() {
             if (req.epoch != agent_pool_.route_epoch[req.agent_id] ||
                 agent_pool_.is_waiting_route[req.agent_id] == 0) {
-              res.agent_id = req.agent_id;
-              res.epoch = req.epoch;
-              res.success = false;
               return;
             }
 
@@ -614,29 +614,26 @@ void TrafficEngine::StartRouterWorker() {
               }
             }();
 
-            res.agent_id = req.agent_id;
-            res.epoch = req.epoch;
-            if (result) {
-              res.success = true;
-              res.path_len = static_cast<uint16_t>(std::min<size_t>(
-                  result->path.size(), traffic::common::net::MAX_ROUTE_PATH));
-              for (size_t j = 0; j < res.path_len; ++j) {
-                res.path[j] = result->path[j];
-                res.edge_etas_sec[j] = result->etas[j];
-              }
-              if constexpr (ROUTER_PROFILE_ENABLED) {
-                res.visited_nodes_count = result->visited_nodes_count;
-                res.route_cycles = result->route_cycles;
-              } else {
-                res.visited_nodes_count = 0;
-                res.route_cycles = 0;
-              }
-            } else {
-              res.success = false;
-              res.visited_nodes_count = 0;
-              res.route_cycles = 0;
+            if (!result) return;
+            RouteResponse completed{};
+            completed.agent_id = req.agent_id;
+            completed.epoch = req.epoch;
+            completed.path_len = static_cast<uint16_t>(std::min<size_t>(
+                result->path.size(), traffic::common::net::MAX_ROUTE_PATH));
+            if (result->etas.size() < completed.path_len) return;
+            for (size_t j = 0; j < completed.path_len; ++j) {
+              completed.path[j] = result->path[j];
+              completed.edge_etas_sec[j] = result->etas[j];
             }
-          });
+            if constexpr (ROUTER_PROFILE_ENABLED) {
+              completed.visited_nodes_count = result->visited_nodes_count;
+              completed.route_cycles = result->route_cycles;
+            }
+            completed.success = true;
+            res = completed;
+          })) {
+            ++accepted;
+          }
         }
 
         std::chrono::steady_clock::time_point w_start;
@@ -654,8 +651,7 @@ void TrafficEngine::StartRouterWorker() {
           router_wait_time_us_.fetch_add(w_us, std::memory_order_relaxed);
         }
 
-        size_t added = req_batch.size();
-        routes_computed_.fetch_add(static_cast<uint32_t>(added),
+        routes_computed_.fetch_add(static_cast<uint32_t>(accepted),
                                    std::memory_order_relaxed);
 
         router_ep_->Send(res_batch);

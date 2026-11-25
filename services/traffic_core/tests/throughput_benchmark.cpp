@@ -158,16 +158,16 @@ TEST_CASE("Analytical Throughput Benchmark" * doctest::skip(true)) {
         }
     }
 
-    traffic::core::ThreadPool pool(num_threads, g_use_affinity, g_avoid_os); 
     std::atomic<int> completed_tasks{0};
-    
     std::vector<std::vector<RouteStats>> thread_results(num_threads);
     for (auto& vec : thread_results) vec.reserve(NUM_TASKS / num_threads + 100);
+    traffic::core::ThreadPool pool(num_threads, g_use_affinity, g_avoid_os);
+    int accepted_tasks = 0;
 
     auto start_time = std::chrono::high_resolution_clock::now();
 
     for (int i = 0; i < NUM_TASKS; ++i) {
-        pool.Enqueue([&router_manager, &tasks, i, &completed_tasks, &thread_results, num_threads]() {
+        if (!pool.Enqueue([&router_manager, &tasks, i, &completed_tasks, &thread_results]() {
             int thread_id = core::ThreadPool::GetWorkerId();
             auto t_start = std::chrono::high_resolution_clock::now();
             
@@ -193,13 +193,17 @@ TEST_CASE("Analytical Throughput Benchmark" * doctest::skip(true)) {
                     duration_sec
                 });
             }
-            completed_tasks.fetch_add(1, std::memory_order_release);
-        });
+            completed_tasks.fetch_add(1, std::memory_order_relaxed);
+        })) {
+            break;
+        }
+        ++accepted_tasks;
     }
 
-    while (completed_tasks.load(std::memory_order_acquire) < NUM_TASKS) {
-        std::this_thread::yield();
-    }
+    pool.WaitForAll();
+    REQUIRE_MESSAGE(accepted_tasks == NUM_TASKS, "Не все задачи приняты; замер недействителен");
+    REQUIRE_MESSAGE(completed_tasks.load(std::memory_order_relaxed) == NUM_TASKS,
+                    "Задача отменена или завершилась исключением; замер недействителен");
 
     auto end_time = std::chrono::high_resolution_clock::now();
     double total_seconds = std::chrono::duration<double>(end_time - start_time).count();

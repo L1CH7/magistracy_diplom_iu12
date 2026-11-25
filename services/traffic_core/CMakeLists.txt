@@ -76,6 +76,14 @@ endif()
 option(TRAFFIC_BUILD_TESTS "Build unit and functional tests" ON)
 
 if(TRAFFIC_BUILD_TESTS)
+    enable_testing()
+    find_package(Threads REQUIRED)
+    add_executable(test_thread_pool tests/test_thread_pool.cpp)
+    target_include_directories(test_thread_pool PRIVATE src 3rd_party/doctest)
+    target_link_libraries(test_thread_pool PRIVATE concurrentqueue Threads::Threads)
+    add_test(NAME thread_pool COMMAND test_thread_pool)
+    set_tests_properties(thread_pool PROPERTIES TIMEOUT 15)
+
     add_executable(test_functional tests/test_functional.cpp)
     target_include_directories(test_functional PRIVATE 
         src/modules/router/include 

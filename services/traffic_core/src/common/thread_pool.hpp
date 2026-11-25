@@ -1,12 +1,14 @@
 #pragma once
 
-#include "concurrentqueue/concurrentqueue.h"
-#include <thread>
-#include <vector>
-#include <functional>
 #include <atomic>
-#include <print>
-#include <semaphore>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <limits>
+#include <mutex>
+#include <thread>
+#include <utility>
+#include <vector>
 
 #ifdef __linux__
 #include <pthread.h>
@@ -88,28 +90,51 @@ public:
     ~ThreadPool()
     {
         Stop();
-        for( auto & worker : workers_ )
-        {
-            if( worker.joinable() )
-            {
-                worker.join();
-            }
-        }
     }
 
     template< class F >
-    void Enqueue( F && f )
+    bool Enqueue( F && f )
     {
-        active_tasks_.fetch_add( 1, std::memory_order_relaxed );
-        tasks_.enqueue( [this, task = std::forward< F >( f )]() {
-            task();
-            auto prev = active_tasks_.fetch_sub( 1, std::memory_order_release );
-            if( prev == 1 )
-            {
-                active_tasks_.notify_all();
+        return Enqueue(std::forward<F>(f), [] {});
+    }
+
+    template< class F, class C >
+    bool Enqueue( F && f, C && on_cancel )
+    {
+        WorkItem item;
+        try {
+            item.run = std::forward<F>(f);
+            item.cancel = std::forward<C>(on_cancel);
+        } catch (...) {
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(admission_mutex_);
+            if (stop_.load(std::memory_order_relaxed) ||
+                active_tasks_.load(std::memory_order_relaxed) == std::numeric_limits<int>::max()) {
+                return false;
             }
-        } );
-        task_sem_.release();
+            try {
+                tasks_.push_back(std::move(item));
+            } catch (...) {
+                return false;
+            }
+            active_tasks_.fetch_add(1, std::memory_order_relaxed);
+        }
+        task_cv_.notify_one();
+        return true;
+    }
+
+    [[nodiscard]] int PendingTasks() const noexcept
+    {
+        return active_tasks_.load(std::memory_order_acquire);
+    }
+
+    void WaitUntilClosed() const noexcept
+    {
+        while (!stop_.load(std::memory_order_acquire)) {
+            stop_.wait(false, std::memory_order_acquire);
+        }
     }
 
     void WaitForAll()
@@ -121,39 +146,63 @@ public:
         }
     }
 
+    // Вызывается извне пула: задача и обработчик отмены не могут ожидать сами себя.
     void Stop()
     {
-        stop_.store( true, std::memory_order_release );
-        task_sem_.release( static_cast< std::ptrdiff_t >( workers_.size() ) );
+        std::lock_guard<std::mutex> join_lock(stop_mutex_);
+        {
+            std::lock_guard<std::mutex> lock(admission_mutex_);
+            if (stop_.exchange(true, std::memory_order_release)) return;
+            paused_ = false;
+        }
+        stop_.notify_all();
+        task_cv_.notify_all();
         ClearTasks();
+        for (auto& worker : workers_) {
+            if (worker.joinable()) worker.join();
+        }
+        WaitForAll();
     }
 
     void ClearTasks()
     {
-        std::function< void() > dummy_task;
-        while( tasks_.try_dequeue( dummy_task ) )
-        {
-            task_sem_.try_acquire();
-            auto prev = active_tasks_.fetch_sub( 1, std::memory_order_release );
-            if( prev == 1 )
+        for (;;) {
+            WorkItem item;
             {
-                active_tasks_.notify_all();
+                std::lock_guard<std::mutex> lock(admission_mutex_);
+                if (tasks_.empty()) return;
+                item = std::move(tasks_.front());
+                tasks_.pop_front();
             }
+            try { item.cancel(); } catch (...) {}
+            FinishTask();
         }
     }
 
     void SetPaused(bool paused)
     {
-        paused_.store(paused, std::memory_order_release);
-        if(!paused) {
-            // Wake up any workers that might be sleeping 
-            task_sem_.release(static_cast<std::ptrdiff_t>(workers_.size()));
+        {
+            std::lock_guard<std::mutex> lock(admission_mutex_);
+            if (stop_.load(std::memory_order_relaxed) || paused_ == paused) return;
+            paused_ = paused;
         }
+        if (!paused) task_cv_.notify_all();
     }
 
     static int GetWorkerId() { return g_worker_id; }
 
 private:
+    struct WorkItem {
+        std::function<void()> run;
+        std::function<void()> cancel;
+    };
+
+    void FinishTask() noexcept
+    {
+        auto prev = active_tasks_.fetch_sub(1, std::memory_order_release);
+        if (prev == 1) active_tasks_.notify_all();
+    }
+
     void SetAffinity( int core_id )
     {
 #ifdef __linux__
@@ -168,36 +217,32 @@ private:
 
     void WorkerLoop()
     {
-        while( true )
-        {
-            if (paused_.load(std::memory_order_acquire)) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                continue;
-            }
-
-            std::function< void() > task;
-            if( tasks_.try_dequeue( task ) )
+        for (;;) {
+            WorkItem item;
             {
-                task();
+                std::unique_lock<std::mutex> lock(admission_mutex_);
+                task_cv_.wait(lock, [this] {
+                    return stop_.load(std::memory_order_relaxed) ||
+                           (!paused_ && !tasks_.empty());
+                });
+                if (stop_.load(std::memory_order_relaxed)) return;
+                item = std::move(tasks_.front());
+                tasks_.pop_front();
             }
-            else if( stop_.load( std::memory_order_acquire ) )
-            {
-                break;
-            }
-            else
-            {
-                task_sem_.acquire();
-            }
+            try { item.run(); } catch (...) {}
+            FinishTask();
         }
     }
 
 private:
     std::vector< std::thread > workers_;
-    moodycamel::ConcurrentQueue< std::function< void() > > tasks_;
-    std::atomic< bool > stop_{ false };
-    std::atomic< bool > paused_{ false };
-    std::atomic< int > active_tasks_{ 0 };
-    std::counting_semaphore< 1000000 > task_sem_{ 0 };
+    std::deque<WorkItem> tasks_;
+    std::atomic<bool> stop_{false};
+    bool paused_ = false;
+    std::atomic<int> active_tasks_{0};
+    std::mutex admission_mutex_;
+    std::mutex stop_mutex_;
+    std::condition_variable task_cv_;
 };
 
 } // namespace traffic::core
