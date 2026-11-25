@@ -32,6 +32,9 @@ endif()
 # OpenMP for parallel computing
 find_package(OpenMP REQUIRED)
 
+option(TRAFFIC_BUILD_TESTS "Build unit and functional tests" ON)
+option(TRAFFIC_BUILD_DEMAND_TAPE_TEST "Build the isolated demand tape codec and its test" OFF)
+
 # ============================
 # MODULES (Архитектура системы)
 # ============================
@@ -73,10 +76,15 @@ endif()
 # ============================
 # TESTS
 # ============================
-option(TRAFFIC_BUILD_TESTS "Build unit and functional tests" ON)
-
 if(TRAFFIC_BUILD_TESTS)
     enable_testing()
+    if(TRAFFIC_BUILD_DEMAND_TAPE_TEST)
+        add_executable(test_demand_tape tests/test_demand_tape.cpp)
+        target_link_libraries(test_demand_tape PRIVATE traffic_demand_tape)
+        add_test(NAME demand_tape COMMAND test_demand_tape)
+        set_tests_properties(demand_tape PROPERTIES TIMEOUT 15)
+    endif()
+
     find_package(Threads REQUIRED)
     add_executable(test_thread_pool tests/test_thread_pool.cpp)
     target_include_directories(test_thread_pool PRIVATE src 3rd_party/doctest)
