@@ -222,6 +222,65 @@ class CchElimTreeRouter {
     return best_dist;
   }
 
+  // Compressed path stack: each uint64_t encodes (u << 33) | (v << 1) | is_up
+  // Top of stack (back()) is the next edge from current position towards t.
+  uint32_t QueryCompressedPath(QueryWorkspace& ws, uint32_t s_raw, uint32_t t_raw,
+                               std::vector<uint64_t>& out_stack) const {
+    out_stack.clear();
+    if (s_raw == t_raw) return 0;
+    uint32_t meet = UINT32_MAX;
+    uint32_t best_dist = QueryCore(ws, s_raw, t_raw, meet, true);
+    if (best_dist >= kInfDist || meet == UINT32_MAX) return kInfDist;
+
+    uint32_t s = rank_[s_raw];
+    uint32_t t = rank_[t_raw];
+
+    std::vector<uint32_t> fwd_chain;
+    for (uint32_t u = meet; u != UINT32_MAX; u = ws.parent_f[u]) {
+      fwd_chain.push_back(u);
+      if (u == s) break;
+    }
+    std::reverse(fwd_chain.begin(), fwd_chain.end());
+
+    std::vector<uint32_t> bwd_chain;
+    for (uint32_t u = meet; u != t && u != UINT32_MAX; u = ws.parent_b[u]) {
+      bwd_chain.push_back(u);
+    }
+
+    // Push in reverse order so back() is the first edge from s
+    for (size_t i = bwd_chain.size(); i > 0; --i) {
+      uint32_t u = bwd_chain[i - 1];
+      uint32_t v = ws.parent_b[u];
+      out_stack.push_back(PackHop(u, v, false));
+    }
+    for (size_t i = fwd_chain.size(); i > 1; --i) {
+      uint32_t u = fwd_chain[i - 2];
+      uint32_t v = fwd_chain[i - 1];
+      out_stack.push_back(PackHop(u, v, true));
+    }
+    return best_dist;
+  }
+
+  // O(1) amortized lazy unpacking of the next base segment from compressed stack
+  uint32_t PopNextHop(std::vector<uint64_t>& stack) const {
+    while (!stack.empty()) {
+      uint64_t item = stack.back();
+      stack.pop_back();
+      uint32_t u = static_cast<uint32_t>(item >> 33);
+      uint32_t v = static_cast<uint32_t>((item >> 1) & 0xFFFFFFFFULL);
+      bool is_up = (item & 1ULL) != 0;
+      uint32_t mid = is_up ? UnpackMid(up_packed_[FindEdge(u, v)])
+                           : UnpackMid(down_packed_[FindEdge(v, u)]);
+      if (mid == kNoMid) {
+        return inv_rank_[v];
+      }
+      // u -> mid (down, since mid < u) then mid -> v (up, since mid < min(u,v))
+      stack.push_back(PackHop(mid, v, true));
+      stack.push_back(PackHop(u, mid, false));
+    }
+    return UINT32_MAX;
+  }
+
   uint32_t NumChEdges() const { return up_off_.empty() ? 0 : up_off_.back(); }
 
  private:
@@ -297,6 +356,9 @@ class CchElimTreeRouter {
 
   static inline uint64_t Pack(uint32_t dist, uint32_t mid) {
     return (static_cast<uint64_t>(dist) << 32) | mid;
+  }
+  static inline uint64_t PackHop(uint32_t u, uint32_t v, bool is_up) {
+    return (static_cast<uint64_t>(u) << 33) | (static_cast<uint64_t>(v) << 1) | (is_up ? 1ULL : 0ULL);
   }
   static inline uint32_t UnpackDist(uint64_t p) { return static_cast<uint32_t>(p >> 32); }
   static inline uint32_t UnpackMid(uint64_t p) { return static_cast<uint32_t>(p & 0xFFFFFFFFULL); }
