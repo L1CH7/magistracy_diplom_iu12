@@ -78,11 +78,8 @@ public:
     if (transition_timing_.size() != agent_count) {
       transition_timing_.resize(agent_count);
     }
-    const bool use_active_list = false;
-    if (!use_active_list) {
-      for (auto &timing : transition_timing_) {
-        timing.valid = false;
-      }
+    for (auto &timing : transition_timing_) {
+      timing.valid = false;
     }
     if (agent_count == 0) {
       return true;
@@ -94,19 +91,18 @@ public:
     const traffic::EdgeID *__restrict current_edges = pool_.current_edge.data();
     const float *__restrict inv_len = pool_.inv_edge_length_m.data();
 
-    auto process_agent = [&](size_t agent_idx) {
-      transition_timing_[agent_idx].valid = false;
+    for (size_t agent_idx = 0; agent_idx < agent_count; ++agent_idx) {
       if (status[agent_idx] == AgentStatus::CAP_HOLD) {
         // Длину объездного ребра нельзя проехать мгновенно в фазе возврата.
         const float length = 1.0f / inv_len[agent_idx];
         const float speed = ComputeEdgeEntrySpeed(current_edges[agent_idx], ctx, length);
         pos[agent_idx] = std::min(length, pos[agent_idx] + dt * speed);
         vel[agent_idx] = pos[agent_idx] < length ? speed : 0.0f;
-        return;
+        continue;
       }
       if (status[agent_idx] == AgentStatus::INACTIVE ||
           status[agent_idx] == AgentStatus::VIRTUAL_BUFFER) {
-        return;
+        continue;
       }
 
       traffic::EdgeID current_edge = current_edges[agent_idx];
@@ -196,15 +192,6 @@ public:
         transition_timing_[agent_idx].valid = true;
         pos[agent_idx] = edge_len;
       }
-    };
-    if (use_active_list) {
-      for (uint32_t id : *ctx.active_agents) {
-        process_agent(id);
-      }
-    } else {
-      for (size_t agent_idx = 0; agent_idx < agent_count; ++agent_idx) {
-        process_agent(agent_idx);
-      }
     }
 
     // Возврат из буфера выполняется после физического движения: один dt не используется дважды.
@@ -221,24 +208,15 @@ public:
     }
     candidates.clear();
 
-    auto collect_candidate = [&](size_t i) {
-      if (pool_.IsPhysicalDriving(i) &&
-          IsAtEdgeBoundary(pos[i], 1.0f / inv_len[i])) {
-        candidates.emplace_back(TransitionCandidate{static_cast<uint32_t>(i),
-                                                    current_edges[i],
-                                                    transition_timing_[i].valid
-                                                        ? transition_timing_[i].sort_pos
-                                                        : pos[i]});
-      }
-    };
-    if (use_active_list) {
-      for (uint32_t id : *ctx.active_agents) {
-        collect_candidate(id);
-      }
-    } else {
-      for (size_t i = 0; i < agent_count; ++i) {
-        collect_candidate(i);
-      }
+    for (size_t i = 0; i < agent_count; ++i) {
+        if (pool_.IsPhysicalDriving(i) &&
+            IsAtEdgeBoundary(pos[i], 1.0f / inv_len[i])) {
+          candidates.emplace_back(TransitionCandidate{static_cast<uint32_t>(i),
+                                                      current_edges[i],
+                                                      transition_timing_[i].valid
+                                                          ? transition_timing_[i].sort_pos
+                                                          : pos[i]});
+        }
     }
 
     if (!candidates.empty()) {
@@ -368,6 +346,13 @@ public:
 
         if (next_idx < route.size()) {
           traffic::EdgeID next_edge = route[next_idx];
+          if (ctx.lane_credit && old_edge < ctx.edge_count && ctx.lane_credit[old_edge] < 1.0) {
+            pool_.route_progress_idx[agent_idx]--;
+            pool_.pos_meters[agent_idx] = edge_len;
+            pool_.velocity_mps[agent_idx] = 0.0f;
+            blocked = true;
+            break;
+          }
 
           // Prefetch attributes and volumes of the subsequent edge in the route
           if (next_idx + 1 < route.size()) {
@@ -472,6 +457,9 @@ public:
 
           pool_.RemoveSpillbackWait(agent_idx);
           pool_.current_edge[agent_idx] = next_edge;
+          if (ctx.lane_credit && old_edge < ctx.edge_count) {
+            ctx.lane_credit[old_edge] -= 1.0;
+          }
           pool_.edge_enter_time_sec[agent_idx] = ctx.current_time_sec;
           pool_.in_queue[agent_idx] = 0;
           pool_.spillback_start_time_sec[agent_idx] = 0;
@@ -590,7 +578,7 @@ private:
 public:
   void ApplyStrictV2Finish(uint32_t id, EdgeID origin, const PhysicsContext &ctx) {
     StrictFifoGeometry geometry;
-    if (!geometry.Build(pool_, ctx.edge_count)) {
+    if (!geometry.Build(pool_, ctx.edge_count, ctx.edge_attributes)) {
       throw std::logic_error("strict_v2: invalid geometry on finish");
     }
     if (origin >= ctx.edge_count || geometry.head[origin] != id) {
@@ -601,7 +589,7 @@ public:
 
   void ApplyStrictV2Admit(uint32_t id, EdgeID dst, const PhysicsContext &ctx) {
     StrictFifoGeometry geometry;
-    if (!geometry.Build(pool_, ctx.edge_count)) {
+    if (!geometry.Build(pool_, ctx.edge_count, ctx.edge_attributes)) {
       throw std::logic_error("strict_v2: invalid geometry on admit");
     }
     if (dst >= ctx.edge_count) {
@@ -612,7 +600,7 @@ public:
 
   void ApplyStrictV2Move(uint32_t id, EdgeID origin, EdgeID dst, const PhysicsContext &ctx) {
     StrictFifoGeometry geometry;
-    if (!geometry.Build(pool_, ctx.edge_count)) {
+    if (!geometry.Build(pool_, ctx.edge_count, ctx.edge_attributes)) {
       throw std::logic_error("strict_v2: invalid geometry on move");
     }
     if (origin >= ctx.edge_count || dst >= ctx.edge_count || geometry.head[origin] != id) {
@@ -625,10 +613,14 @@ public:
 private:
   [[nodiscard]] bool AdvanceStrict(float dt, const PhysicsContext &ctx) {
     if (!std::isfinite(dt) || dt < 0.0f || !pool_.transition_queue.empty()) return false;
-    const auto& snapshot = CheckStrictSnapshot(ctx);
-    if (!snapshot.valid) return false;
+    static thread_local StrictFifoGeometry local_geom;
+    if (ctx.active_agents != nullptr && !ctx.active_agents->empty()) {
+      if (!local_geom.Build(pool_, ctx.edge_count, *ctx.active_agents)) return false;
+    } else {
+      if (!local_geom.Build(pool_, ctx.edge_count, ctx.edge_attributes)) return false;
+    }
     pool_.transition_queue.reserve(std::min<std::size_t>(pool_.Size(), ctx.edge_count));
-    const auto &geometry = snapshot.geometry;
+    const auto &geometry = local_geom;
     for (EdgeID edge = 0; edge < ctx.edge_count; ++edge) {
       if (geometry.head[edge] == StrictFifoGeometry::kNone) continue;
       const float length = StrictLength(edge, ctx);
@@ -640,7 +632,7 @@ private:
         const bool at_front = leader == StrictFifoGeometry::kNone;
         const float before = pool_.pos_meters[id];
         const float desired = before + dt * speed;
-        const float limit = at_front ? length : StrictFifoGeometry::Behind(pool_.pos_meters[leader]);
+        const float limit = at_front ? length : StrictFifoGeometry::Behind(pool_.pos_meters[leader], geometry.EdgeGap(edge));
         // Сохранение зазора: каждый предшественник уже передвинут вперёд;
         // ни одна запись в цепочке не меняет физический порядок её владельцев.
         float after = std::max(before, std::min(desired, limit));
