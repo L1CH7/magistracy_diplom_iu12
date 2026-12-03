@@ -162,9 +162,10 @@ struct OnlineDualController {
           const double d_rel_occ = (occ >= thresh) ? ((occ - prev_occ[e]) / safe_cap) : 0.0;
           const double lane_scale = (ctx.lane_credit != nullptr) ? (1.0 / static_cast<double>(lanes_e)) : 1.0;
           if (occ <= thresh) {
-            tau[e] *= std::max(0.0, 1.0 - 0.02 * dt);
+            tau[e] *= 0.85;
           }
-          tau[e] = std::max(0.0, tau[e] + lane_scale * (gamma * rel_excess * 10.0 * dt + beta_pd * d_rel_occ * 10.0));
+          tau[e] = std::max(0.0, tau[e] + lane_scale * (gamma * rel_excess * dt + beta_pd * d_rel_occ));
+          tau[e] = std::min(tau[e], std::max(30.0, 10.0 * t_free));
           prev_occ[e] = occ;
           weights[e] = t_free + tau[e];
         }
@@ -1129,9 +1130,7 @@ void TrafficEngine::ServiceOracleFieldMaintenance(float old_sim_time,
   if (!router_manager_.IsUsingOracle()) return;
   static const bool disable_oracle_refresh = []() {
     const char* v = std::getenv("TRAFFIC_DISABLE_ORACLE_REFRESH");
-    if (v && *v) return std::string(v) == "1";
-    const char* uc = std::getenv("TRAFFIC_USE_CCH");
-    return uc && std::atoi(uc) != 0;
+    return v && std::string(v) == "1";
   }();
   if (disable_oracle_refresh) return;
   static const uint32_t oracle_refresh_sec = []() {
