@@ -28,6 +28,8 @@
 namespace traffic::core
 {
 
+struct TrafficEngineRouteAdmissionTest;
+
 class TrafficEngine
 {
 public:
@@ -40,7 +42,8 @@ public:
     TrafficEngine & operator=( const TrafficEngine & ) = delete;
 
     // Initialization
-    std::expected< void, std::string > Init( const std::string & data_path );
+    std::expected< void, std::string > Init( const std::string & data_path,
+                                             const std::filesystem::path & scenario_path = {} );
 
     // Simulation Flow
     void SpawnAgents( uint32_t num_agents, uint16_t asf,
@@ -212,6 +215,7 @@ public:
     bool GetDiurnalProfileEnabled() const { return diurnal_profile_enabled_.load(std::memory_order_relaxed); }
     bool GetRespawnEnabled() const { return GetDiurnalProfileEnabled(); }
     bool GetDeadlockMitigationEnabled() const { return hub_scenario_mgr_.GetDeadlockMitigationEnabled(); }
+    bool GetStrictCapEnabled() const { return hub_scenario_mgr_.GetStrictCapEnabled(); }
     uint8_t GetDeadlockMitigationMode() const { return hub_scenario_mgr_.GetDeadlockMitigationMode(); }
     float GetTimeToTeleportSec() const { return hub_scenario_mgr_.GetTimeToTeleportSec(); }
     float GetMinVirtualSpeedMps() const { return hub_scenario_mgr_.GetMinVirtualSpeedMps(); }
@@ -220,12 +224,37 @@ public:
     // ---- Strict SO mode (изолированный модуль, этап 5) ----
     // Конфиг строго СО-режима. По умолчанию enabled=false — поведение
     // движка байт-в-байт прежнее (CAP-гейтинг телепорта не активен).
-    void ConfigureStrictSo(const router::compute::StrictSoConfig & cfg) { strict_so_config_ = cfg; }
+    void ConfigureStrictSo(const router::compute::StrictSoConfig & cfg) {
+        if (is_initialized_) {
+            auto frozen = cfg;
+            frozen.enabled = strict_so_config_.enabled;
+            frozen.buffer_mode = strict_so_config_.buffer_mode;
+            frozen.single_fifo_ignore_lanes = strict_so_config_.single_fifo_ignore_lanes;
+            strict_so_config_ = frozen;
+            return;
+        }
+        strict_so_config_ = cfg;
+    }
     const router::compute::StrictSoConfig & GetStrictSoConfig() const noexcept { return strict_so_config_; }
+    void ConfigureStrictCapForTest(const data_provider::PhysicsContext &ctx) noexcept {
+        strict_so_cap_context_ = ctx;
+        strict_so_cap_context_.strict_cap_enabled = true;
+    }
+    void ProcessStrictCapForTest(float dt) noexcept {
+        kin_system_.ProcessStrictCap(dt, strict_so_cap_context_);
+    }
     // Мониторинг CAP: тики с обнаруженным циклом Коффмана / тики, где CAP
     // разрешил телепорт (для CAP: только тики с циклом).
     [[nodiscard]] uint64_t GetStrictSoCapCycleTicks() const noexcept { return strict_so_cap_cycle_ticks_.load(std::memory_order_relaxed); }
     [[nodiscard]] uint64_t GetStrictSoCapTeleportTicks() const noexcept { return strict_so_cap_teleport_ticks_.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint64_t GetStrictSoCapHeadsReleased() const noexcept { return strict_so_cap_heads_released_; }
+    [[nodiscard]] uint64_t GetStrictSoCapReturns() const noexcept { return strict_so_cap_returns_; }
+    [[nodiscard]] uint32_t GetStrictCapHoldCapacity() const noexcept { return strict_cap_hold_capacity_; }
+    [[nodiscard]] uint32_t GetStrictCapHoldEdge() const noexcept { return strict_cap_hold_edge_; }
+    [[nodiscard]] uint32_t GetStrictCapHoldOccupancy() const noexcept { return strict_cap_hold_occupancy_; }
+    [[nodiscard]] const data_provider::PhysicsContext::CapTrace & GetStrictCapTrace() const noexcept { return strict_cap_trace_; }
+    [[nodiscard]] const data_provider::AgentPool & GetStrictCapAgentsForTest() const noexcept { return agent_pool_; }
+    [[nodiscard]] const data_provider::RouteArena & GetStrictCapRoutesForTest() const noexcept { return route_arena_; }
     // Мониторинг MSA-калькулятора (при отсутствии конфигурации diverge-узлов
     // пересчётов нет — честно отражаем это в отчёте).
     const router::compute::MsaSplitCalculator::Monitoring & GetStrictSoMsaMonitoring() const noexcept { return strict_so_msa_.monitoring(); }
@@ -275,6 +304,47 @@ private:
     void CollectRerouteRetries(uint32_t tick, int& tokens);
     void RegisterRerouteRequests(std::span<common::net::RouteRequest> requests);
     void AdmitWaitingAgents();
+    uint32_t ComputeMfdAdmitBudget(uint32_t active_now, double dt, uint32_t waiting_count);
+    void StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx);
+    void GuidedPibtYieldOnS1(data_provider::PhysicsContext &ctx,
+                             data_provider::AgentPool &pool,
+                             const StrictCapDetector::Snapshot &snap,
+                             const std::vector<std::vector<std::size_t>> &s1_forward,
+                             const std::vector<uint8_t> &in_cycle);
+    // Только тестовый friend: детерминированная выдача маршрута без асинхронного
+    // worker и управляемый порядок допуска. Обычный путь вызывает прежнюю
+    // AdmitWaitingAgents() и эти методы не использует.
+    void EnableDeterministicRouteInjectionForTest();
+    void ReleaseDueEventsForTest();
+    void SpawnDemandEventForTest(uint32_t logical_agent);
+    void InjectRouteForTest(uint32_t id,
+                            std::span<const traffic::EdgeID> path,
+                            std::span<const uint32_t> etas,
+                            std::span<const uint32_t> exits);
+    void InjectRouteResponseForTest(uint32_t id, uint32_t epoch,
+                                    std::span<const traffic::EdgeID> path,
+                                    std::span<const uint32_t> etas,
+                                    std::span<const uint32_t> exits);
+    void DecideAdmissionForTest(std::span<const uint32_t> order);
+    bool AdmitOneForTest(uint32_t id);
+    void DisableDeadlockMitigationForTest();
+    void DisableStrictCapReleaseForTest();
+    void SetStrictCapFailAfterP1ForTest(bool v) noexcept { strict_cap_fail_after_p1_for_test_ = v; }
+    void SetStrictCapForceReleaseAgentForTest(uint32_t id) noexcept { strict_cap_force_release_agent_for_test_ = id; }
+    void SetStrictCapNoReleaseForTest(bool v) noexcept { strict_cap_no_release_for_test_ = v; }
+    void SetStrictCapFailAfterRetryForTest(bool v) noexcept { strict_cap_fail_after_retry_for_test_ = v; }
+    public:
+    void DisableMprForTest();
+    private:
+    void DisableRespawnForTest();
+    void EnablePriorityMergeForTest(bool enabled = true);
+    void SetTripPriorityMetaForTest(uint32_t id, uint32_t priority_rank, double due_time_sec,
+                                    uint64_t demand_ordinal, uint32_t epoch);
+    friend struct StrictPriorityMergeTestAccess;
+    [[nodiscard]] const std::vector<uint32_t> &GetTestAdmissionQueue() const noexcept { return admission_queue_; }
+    [[nodiscard]] bool GetTestRouteInjectionEnabled() const noexcept { return deterministic_route_injection_for_test_; }
+    // Локальные действия на границе маршрута только тестового exact-стенда.
+    void DecideBoundaryTransitionForTest(uint32_t id, bool transition_now);
     void BuildAndPublishForecast();
     void ServiceOracleFieldMaintenance(float old_sim_time, float new_sim_time);
     void RecordDemandRequest(const common::net::RouteRequest& request, double due_time_sec);
@@ -299,6 +369,34 @@ private:
     router::compute::MsaSplitCalculator strict_so_msa_{0};
     mutable std::atomic< uint64_t > strict_so_cap_cycle_ticks_{ 0 };
     mutable std::atomic< uint64_t > strict_so_cap_teleport_ticks_{ 0 };
+    mutable uint64_t strict_so_cap_heads_released_{ 0 };
+    mutable uint64_t strict_so_cap_returns_{ 0 };
+    mutable uint32_t strict_cap_hold_capacity_{ 0 };
+    mutable uint32_t strict_cap_hold_edge_{ UINT32_MAX };
+    mutable uint32_t strict_cap_hold_occupancy_{ 0 };
+    bool strict_cap_fail_after_p1_for_test_{false};
+    uint32_t strict_cap_force_release_agent_for_test_{UINT32_MAX};
+    std::vector<std::vector<std::size_t>> last_s1_forward_;
+    std::vector<std::vector<std::size_t>> last_s1_reverse_;
+    std::vector<uint32_t> last_s1_v_candidates_;
+    std::vector<uint8_t> last_s1_in_cycle_;
+    bool last_s1_no_release_{false};
+    std::vector<std::pair<uint32_t, uint32_t>> last_finish_events_;
+    bool strict_cap_no_release_for_test_{false};
+    bool strict_cap_fail_after_retry_for_test_{false};
+    mutable data_provider::PhysicsContext::CapTrace strict_cap_trace_{};
+    mutable data_provider::PhysicsContext strict_so_cap_context_{};
+
+    // Быстрый инкрементальный кэш физически активных агентов и переиспользуемые буферы для StepStrictPriorityRoundV2
+    std::vector<uint32_t> active_agents_;
+    std::vector<uint32_t> active_agent_pos_;
+    std::vector<uint32_t> moved_gen_;
+    uint32_t current_moved_gen_{1};
+    std::vector<uint32_t> p1_head_;
+    std::vector<uint32_t> p1_touched_edges_;
+    void RebuildActiveAgentsCache();
+    void MarkAgentActive(uint32_t id) noexcept;
+    void MarkAgentInactive(uint32_t id) noexcept;
 
     // Communication
     std::unique_ptr< common::net::TypedEndpoint< traffic::common::net::RouteRequest, traffic::common::net::RouteResponse > > mpr_ep_;
@@ -373,6 +471,21 @@ private:
     std::vector< uint8_t > trip_started_;
     std::vector< uint8_t > waiting_admission_;
     std::vector< uint32_t > admission_queue_;
+    double mfd_pi_integral_ = 0.0;
+    std::vector< double > lane_credit_buf_;
+    std::vector< double > lane_credit_last_time_;
+    bool priority_merge_enabled_ = false;
+    std::vector< data_provider::PhysicsContext::TripPriorityMeta > trip_priority_meta_;
+    std::vector< uint32_t > trip_epoch_;
+    void PreflightPriorityState() const;
+    // Включается только тестовым friend для детерминированного path injection;
+    // production worker/admission остаются прежними при false.
+    bool deterministic_route_injection_for_test_{ false };
+    bool test_deadlock_mitigation_disabled_{ false };
+    bool test_mpr_disabled_{ false };
+    bool test_respawn_disabled_{ false };
+    std::vector< uint32_t > test_admission_order_;
+    bool test_admission_decision_active_{ false };
     std::mt19937 respawn_generator_{0xC0FFEEu};
 
     // Telemetry & Throttling
@@ -401,11 +514,14 @@ private:
     uint32_t last_respawn_idx_{ 0 };
     uint16_t asf_{ 1 };
     bool is_initialized_{ false };
+    bool test_strict_cap_release_disabled_{ false };
 
     std::unique_ptr< DemandTapeWriter > demand_tape_writer_;
     DemandTape demand_tape_;
     std::vector< size_t > demand_tape_agent_next_;
     std::vector< std::deque< size_t > > demand_tape_backlog_;
+    std::vector< uint32_t > demand_tape_nonempty_agents_;
+    bool forecast_invalidated_for_single_fifo_{ false };
     std::string demand_tape_hash_;
     uint64_t demand_tape_loaded_events_{ 0 };
     uint64_t demand_tape_recorded_events_{ 0 };
@@ -432,6 +548,7 @@ private:
     std::vector< uint32_t > live_edge_volumes_;
     std::vector< uint32_t > max_live_volumes_;
     std::vector< float >    edge_lengths_cache_;
+    std::vector< uint32_t > edge_gate_capacities_;
     std::unique_ptr< std::atomic< uint32_t >[] > queue_edge_volumes_;
 };
 
