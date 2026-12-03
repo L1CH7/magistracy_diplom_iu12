@@ -629,30 +629,79 @@ private:
     }
     pool_.transition_queue.reserve(std::min<std::size_t>(pool_.Size(), ctx.edge_count));
     const auto &geometry = local_geom;
-    for (EdgeID edge = 0; edge < ctx.edge_count; ++edge) {
-      if (geometry.head[edge] == StrictFifoGeometry::kNone) continue;
-      const float length = StrictLength(edge, ctx);
-      const float speed = ComputeEdgeEntrySpeed(edge, ctx, length);
-      uint32_t leader = StrictFifoGeometry::kNone;
-      for (uint32_t id = geometry.head[edge]; id != StrictFifoGeometry::kNone;
-           id = geometry.next[id]) {
-        const auto status = pool_.status[id];
-        const bool at_front = leader == StrictFifoGeometry::kNone;
-        const float before = pool_.pos_meters[id];
-        const float desired = before + dt * speed;
-        const float limit = at_front ? length : StrictFifoGeometry::Behind(pool_.pos_meters[leader], geometry.EdgeGap(edge));
-        // Сохранение зазора: каждый предшественник уже передвинут вперёд;
-        // ни одна запись в цепочке не меняет физический порядок её владельцев.
-        float after = std::max(before, std::min(desired, limit));
-        if (at_front && IsAtEdgeBoundary(after, length)) after = std::max(before, length);
-        pool_.pos_meters[id] = after;
-        const bool stops = after >= limit && (at_front || pool_.velocity_mps[leader] == 0.0f);
-        pool_.velocity_mps[id] = stops ? 0.0f : speed;
-        if (status == AgentStatus::ACTIVE_FREE_FLOW)
-          SetPhysicalQueue(id, edge, !at_front && stops, ctx);
-        if (at_front && status != AgentStatus::CAP_HOLD && IsAtEdgeBoundary(after, length))
-          pool_.transition_queue.push_back(id);
-        leader = id;
+    const auto &touched = geometry.touched_edges_;
+    const std::size_t n_touched = touched.size();
+    if (n_touched < 128) {
+      static thread_local std::vector<EdgeID> sorted_touched;
+      sorted_touched.assign(touched.begin(), touched.end());
+      std::sort(sorted_touched.begin(), sorted_touched.end());
+      for (const EdgeID edge : sorted_touched) {
+        if (geometry.head[edge] == StrictFifoGeometry::kNone) continue;
+        const float length = StrictLength(edge, ctx);
+        const float speed = ComputeEdgeEntrySpeed(edge, ctx, length);
+        uint32_t leader = StrictFifoGeometry::kNone;
+        for (uint32_t id = geometry.head[edge]; id != StrictFifoGeometry::kNone;
+             id = geometry.next[id]) {
+          const auto status = pool_.status[id];
+          const bool at_front = leader == StrictFifoGeometry::kNone;
+          const float before = pool_.pos_meters[id];
+          const float desired = before + dt * speed;
+          const float limit = at_front ? length : StrictFifoGeometry::Behind(pool_.pos_meters[leader], geometry.EdgeGap(edge));
+          float after = std::max(before, std::min(desired, limit));
+          if (at_front && IsAtEdgeBoundary(after, length)) after = std::max(before, length);
+          pool_.pos_meters[id] = after;
+          const bool stops = after >= limit && (at_front || pool_.velocity_mps[leader] == 0.0f);
+          pool_.velocity_mps[id] = stops ? 0.0f : speed;
+          if (status == AgentStatus::ACTIVE_FREE_FLOW)
+            SetPhysicalQueue(id, edge, !at_front && stops, ctx);
+          if (at_front && status != AgentStatus::CAP_HOLD && IsAtEdgeBoundary(after, length))
+            pool_.transition_queue.push_back(id);
+          leader = id;
+        }
+      }
+    } else {
+      static thread_local std::vector<std::pair<EdgeID, uint32_t>> merged_tq;
+      merged_tq.clear();
+      #pragma omp parallel
+      {
+        std::vector<std::pair<EdgeID, uint32_t>> local_tq;
+        #pragma omp for schedule(dynamic, 64) nowait
+        for (std::size_t ti = 0; ti < n_touched; ++ti) {
+          const EdgeID edge = touched[ti];
+          if (geometry.head[edge] == StrictFifoGeometry::kNone) continue;
+          const float length = StrictLength(edge, ctx);
+          const float speed = ComputeEdgeEntrySpeed(edge, ctx, length);
+          uint32_t leader = StrictFifoGeometry::kNone;
+          for (uint32_t id = geometry.head[edge]; id != StrictFifoGeometry::kNone;
+               id = geometry.next[id]) {
+            const auto status = pool_.status[id];
+            const bool at_front = leader == StrictFifoGeometry::kNone;
+            const float before = pool_.pos_meters[id];
+            const float desired = before + dt * speed;
+            const float limit = at_front ? length : StrictFifoGeometry::Behind(pool_.pos_meters[leader], geometry.EdgeGap(edge));
+            float after = std::max(before, std::min(desired, limit));
+            if (at_front && IsAtEdgeBoundary(after, length)) after = std::max(before, length);
+            pool_.pos_meters[id] = after;
+            const bool stops = after >= limit && (at_front || pool_.velocity_mps[leader] == 0.0f);
+            pool_.velocity_mps[id] = stops ? 0.0f : speed;
+            if (status == AgentStatus::ACTIVE_FREE_FLOW)
+              SetPhysicalQueue(id, edge, !at_front && stops, ctx);
+            if (at_front && status != AgentStatus::CAP_HOLD && IsAtEdgeBoundary(after, length))
+              local_tq.emplace_back(edge, id);
+            leader = id;
+          }
+        }
+        if (!local_tq.empty()) {
+          #pragma omp critical
+          {
+            merged_tq.insert(merged_tq.end(), local_tq.begin(), local_tq.end());
+          }
+        }
+      }
+      std::sort(merged_tq.begin(), merged_tq.end(),
+                [](const auto &a, const auto &b) { return a.first < b.first; });
+      for (const auto &[e, id] : merged_tq) {
+        pool_.transition_queue.push_back(id);
       }
     }
     return true;
