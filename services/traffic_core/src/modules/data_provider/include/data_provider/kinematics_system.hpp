@@ -619,9 +619,18 @@ public:
   }
 
 private:
+  public:
+  [[nodiscard]] const StrictFifoGeometry* TakeStrictGeomIfValid() noexcept {
+    if (!last_strict_geom_valid_) return nullptr;
+    last_strict_geom_valid_ = false;
+    return &last_strict_geom_;
+  }
+  private:
+
   [[nodiscard]] bool AdvanceStrict(float dt, const PhysicsContext &ctx) {
+    last_strict_geom_valid_ = false;
     if (!std::isfinite(dt) || dt < 0.0f || !pool_.transition_queue.empty()) return false;
-    static thread_local StrictFifoGeometry local_geom;
+    auto &local_geom = last_strict_geom_;
     if (ctx.active_agents != nullptr && !ctx.active_agents->empty()) {
       if (!local_geom.Build(pool_, ctx.edge_count, *ctx.active_agents)) return false;
     } else {
@@ -704,6 +713,7 @@ private:
         pool_.transition_queue.push_back(id);
       }
     }
+    last_strict_geom_valid_ = true;
     return true;
   }
 
@@ -942,6 +952,8 @@ private:
   RouteArena &arena_;
   DeadlockMitigationSystem mitigation_system_;
   std::vector<TransitionTiming> transition_timing_;
+  StrictFifoGeometry last_strict_geom_;
+  bool last_strict_geom_valid_ = false;
 };
 
 } // namespace traffic::data_provider
