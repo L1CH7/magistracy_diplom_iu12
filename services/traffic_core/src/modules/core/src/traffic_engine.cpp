@@ -54,7 +54,7 @@ struct OnlineDualController {
   uint64_t prof_step_ns = 0;
 
   void InitFromEnv(uint32_t n_edges, const traffic::data_provider::PhysicsContext& ctx,
-                   std::span<const uint32_t> live_counts,
+                   const std::vector<uint32_t>& live_counts,
                    const std::vector<uint32_t>& gate_caps) {
     static const char* m = std::getenv("TRAFFIC_ONLINE_DUAL_MODE");
     if (!m || !*m) { mode = 0; return; }
@@ -2673,7 +2673,15 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
   // Работаем на месте с agent_pool_ без копирования 2.78M INACTIVE агентов.
   // На случай исключения поддерживаем лёгкий откат только затронутых очередей/контекста.
   data_provider::AgentPool &draft_pool = agent_pool_;
-  std::span<const uint32_t> draft_live(ctx.live_volumes, n_edges);
+  std::vector<uint32_t> draft_live(ctx.live_volumes, ctx.live_volumes + n_edges);
+  std::unique_ptr<std::atomic<uint32_t>[]> draft_queue;
+  if (ctx.queue_volumes != nullptr) {
+    draft_queue = std::make_unique<std::atomic<uint32_t>[]>(n_edges);
+    for (uint32_t e = 0; e < n_edges; ++e) {
+      draft_queue[e].store(ctx.queue_volumes[e].load(std::memory_order_relaxed),
+                           std::memory_order_relaxed);
+    }
+  }
   std::vector<uint32_t> draft_admission = admission_queue_;
   auto &draft_waiting_adm = waiting_admission_;
   auto &draft_trip_spawn_time = trip_spawn_sim_time_;
@@ -2686,6 +2694,8 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
   }
 
   data_provider::PhysicsContext draft_ctx = ctx;
+  draft_ctx.live_volumes = draft_live.data();
+  draft_ctx.queue_volumes = draft_queue.get();
   draft_ctx.cap_hold_occupancy = &draft_hold_occ;
   draft_ctx.completed_agents_out = ctx.completed_agents_out ? &draft_completed : nullptr;
 
@@ -2710,16 +2720,16 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
   auto run_p1_round = [&](bool is_retry) -> uint32_t {
     // S0: pure-validate & frozen snapshot
     const uint64_t s0_hash = compute_state_hash();
-    static thread_local std::vector<uint32_t> frozen_occ;
-    frozen_occ.assign(draft_ctx.live_volumes, draft_ctx.live_volumes + n_edges);
+    std::vector<uint32_t> frozen_occ(n_edges, 0);
     static thread_local std::vector<uint32_t> frozen_cap_buf;
     if (frozen_cap_buf.size() != n_edges) {
       frozen_cap_buf.resize(n_edges);
-      for (uint32_t e = 0; e < n_edges && e < edge_gate_capacities_.size(); ++e) {
-        frozen_cap_buf[e] = edge_gate_capacities_[e];
-      }
     }
     uint32_t* frozen_cap = frozen_cap_buf.data();
+    for (uint32_t e = 0; e < n_edges; ++e) {
+      frozen_occ[e] = draft_ctx.live_volumes[e];
+      if (e < edge_gate_capacities_.size()) frozen_cap[e] = edge_gate_capacities_[e];
+    }
 
     // Финиширующие головы (idx + 1 >= route.size())
     std::vector<std::pair<uint32_t, uint32_t>> finishing_heads;
@@ -3311,7 +3321,7 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
         draft_ctx.cap_hold_edge_id, draft_hold_occ, draft_pool.cap_hold_queue,
         draft_ctx.cap_hold_capacity, draft_ctx.queue_volumes,
         draft_ctx.edge_lengths_m, draft_ctx.single_fifo_ignore_lanes,
-        edge_gate_capacities_, active_agents_, !draft_pool.spillback_wait_queue.empty());
+        edge_gate_capacities_, active_agents_);
     if (!cap_snap.valid) {
       throw std::logic_error("strict_v2: invalid CAP snapshot in S1");
     }
@@ -3566,7 +3576,7 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
         draft_ctx.cap_hold_edge_id, draft_hold_occ, draft_pool.cap_hold_queue,
         draft_ctx.cap_hold_capacity, draft_ctx.queue_volumes,
         draft_ctx.edge_lengths_m, draft_ctx.single_fifo_ignore_lanes,
-        edge_gate_capacities_, active_agents_, false);
+        edge_gate_capacities_, active_agents_);
     if (!final_snap.valid) {
       throw std::logic_error("strict_v2: invalid final CAP snapshot before PublishRound");
     }
@@ -3604,6 +3614,14 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
     agent_pool_.cap_hold_entry_time_sec.swap(draft_pool.cap_hold_entry_time_sec);
     agent_pool_.cap_hold_route_inserted.swap(draft_pool.cap_hold_route_inserted);
 
+    std::copy_n(draft_live.data(), n_edges, ctx.live_volumes);
+    if (ctx.queue_volumes != nullptr && draft_queue != nullptr) {
+      for (uint32_t e = 0; e < n_edges; ++e) {
+        ctx.queue_volumes[e].store(
+            draft_queue[e].load(std::memory_order_relaxed),
+            std::memory_order_relaxed);
+      }
+    }
     admission_queue_.swap(draft_admission);
     // waiting_admission_ and trip_spawn_sim_time_ updated in-place
     total_spawns_ += draft_spawn_delta;
