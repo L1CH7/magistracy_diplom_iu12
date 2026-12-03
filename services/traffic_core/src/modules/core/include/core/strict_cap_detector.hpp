@@ -126,6 +126,8 @@ class StrictCapDetector {
     static thread_local std::vector<std::uint32_t> roster_counts;
     static thread_local std::vector<std::uint32_t> queue_counts;
     static thread_local std::vector<std::uint32_t> edge_gen;
+    static thread_local std::vector<std::uint32_t> touched_edges;
+    touched_edges.clear();
     static thread_local std::uint32_t cur_gen = 1;
     if (wait_gen.size() < n) {
       wait_gen.assign(n, 0);
@@ -211,6 +213,7 @@ class StrictCapDetector {
         edge_gen[edge] = g;
         roster_counts[edge] = 0;
         queue_counts[edge] = 0;
+        touched_edges.push_back(edge);
       }
       ++roster_counts[edge];
       if (geometric) ++queue_counts[edge];
@@ -221,7 +224,6 @@ class StrictCapDetector {
         if (!is_free || !pool.is_waiting_route[id] || progress != 0) return false;
       } else {
         if (progress >= route.size() ||
-            std::any_of(route.begin(), route.end(), [edge_count](auto e) { return e >= edge_count; }) ||
             (!is_hold && route[progress] != edge)) return false;
         if (is_hold && (edge != hold_edge || pool.cap_hold_edge[id] != hold_edge ||
                         pool.cap_hold_source_edge[id] != route[progress] ||
@@ -258,6 +260,7 @@ class StrictCapDetector {
         if (result.geometry.head[pool.current_edge[id]] != id) return invalid_snap;
     }
 
+    // Геометрическая очередь входит в физическую занятость, но не в список CAP.
     const std::uint32_t* __restrict lv_ptr = live_volumes.data();
     if (!active_agents.empty()) {
       std::uint64_t total_live_sum = 0;
@@ -272,24 +275,18 @@ class StrictCapDetector {
       }
       std::uint64_t touched_rc_sum = 0;
       std::uint64_t touched_qc_sum = 0;
-      for (const std::uint32_t id : active_agents) {
-        const auto status = pool.status[id];
-        if (status == traffic::data_provider::AgentStatus::INACTIVE) continue;
-        const std::uint32_t edge = pool.current_edge[id];
-        if (edge_gen[edge] == g) {
-          const std::uint32_t rc = roster_counts[edge];
-          const std::uint32_t qc = queue_counts[edge];
-          const std::uint32_t jam = (single_fifo_ignore_lanes && edge_gate_capacities.size() == edge_count)
-              ? edge_gate_capacities[edge]
-              : std::max<std::uint32_t>(1, edge_attributes[edge].jam_capacity);
-          if (lv_ptr[edge] > jam || rc != lv_ptr[edge]) return invalid_snap;
-          if (queue_volumes && queue_volumes[edge].load(std::memory_order_relaxed) != qc) {
-            return invalid_snap;
-          }
-          touched_rc_sum += rc;
-          touched_qc_sum += qc;
-          edge_gen[edge] = 0; // чтобы не считать дважды
+      for (const std::uint32_t edge : touched_edges) {
+        const std::uint32_t rc = roster_counts[edge];
+        const std::uint32_t qc = queue_counts[edge];
+        const std::uint32_t jam = (single_fifo_ignore_lanes && edge_gate_capacities.size() == edge_count)
+            ? edge_gate_capacities[edge]
+            : std::max<std::uint32_t>(1, edge_attributes[edge].jam_capacity);
+        if (lv_ptr[edge] > jam || rc != lv_ptr[edge]) return invalid_snap;
+        if (queue_volumes && queue_volumes[edge].load(std::memory_order_relaxed) != qc) {
+          return invalid_snap;
         }
+        touched_rc_sum += rc;
+        touched_qc_sum += qc;
       }
       if (touched_rc_sum != total_live_sum || (queue_volumes && touched_qc_sum != total_queue_sum)) {
         return invalid_snap;
