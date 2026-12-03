@@ -2861,7 +2861,7 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
     static thread_local std::vector<std::pair<uint32_t, uint32_t>> blocked_full_heads;
     blocked_full_heads.clear();
     const data_provider::StrictFifoGeometry* s0_geom_ptr = nullptr;
-    data_provider::StrictFifoGeometry s0_geom_fallback;
+    static thread_local data_provider::StrictFifoGeometry s0_geom_fallback;
     if (draft_ctx.strict_cap_enabled) {
       const auto& s0_snap = StrictCapDetector::ValidateCapSnapshot(
           draft_pool, route_arena_, draft_live, draft_ctx.edge_attributes, draft_ctx.graph_view,
@@ -2873,6 +2873,8 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
         throw std::logic_error("strict_priority_round_v2: invalid S0 CAP snapshot");
       }
       s0_geom_ptr = &s0_snap.geometry;
+    } else if (const auto* cached_geom = kin_system_.TakeStrictGeomIfValid()) {
+      s0_geom_ptr = cached_geom;
     } else {
       if (!s0_geom_fallback.Build(draft_pool, n_edges, active_agents_)) {
         throw std::logic_error("strict_priority_round_v2: invalid S0 geometry");
