@@ -2105,7 +2105,13 @@ void TrafficEngine::AdmitWaitingAgents() {
     const char* env = std::getenv("TRAFFIC_SPAWN_CONG_ROUTE");
     return env ? std::atoi(env) : 0;
   }();
-  if (strict_so_config_.strict_priority_round_v2 && (mfd_cap_v2 > 0 || spawn_cong_v2 > 0)) {
+  static const uint32_t mfd_pi_target_v2 = []() {
+    const char* env = std::getenv("TRAFFIC_MFD_PI_TARGET");
+    if (!env) return 0U;
+    long v = std::strtol(env, nullptr, 10);
+    return v > 0 ? static_cast<uint32_t>(v) : 0U;
+  }();
+  if (strict_so_config_.strict_priority_round_v2 && (mfd_cap_v2 > 0 || spawn_cong_v2 > 0 || mfd_pi_target_v2 > 0)) {
     return;
   }
   const auto ctx = MakePhysicsContext(static_cast<uint32_t>(current_sim_time_));
@@ -2187,7 +2193,7 @@ void TrafficEngine::AdmitWaitingAgents() {
   } else {
     std::sort(admission_queue_.begin(), admission_queue_.end());
   }
-  const uint32_t active_now = ctx.active_agents ? static_cast<uint32_t>(ctx.active_agents->size()) : 0U;
+  const uint32_t active_now = static_cast<uint32_t>(active_agents_.size());
   const uint32_t mfd_admit_budget = ComputeMfdAdmitBudget(
       active_now, 1.0, static_cast<uint32_t>(admission_queue_.size()));
   uint32_t admitted_this_tick = 0;
