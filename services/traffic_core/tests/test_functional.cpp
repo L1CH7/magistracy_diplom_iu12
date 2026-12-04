@@ -34,7 +34,7 @@ TEST_CASE("Traffic Core Routing & Volume Management Functional Test") {
     NodeID col_ind[] = {1, 2, 3};
     EdgeWeight weights[] = {100, 100, 100}; // T_free = 100s на сегмент
     
-    GraphView view{row_ptr, col_ind, weights};
+    GraphView view{row_ptr, col_ind, weights, nullptr, num_nodes, num_edges};
     uint32_t num_nodes = 4;
 
     PenaltyScale k_magic[] = {0, 100000, 100000, 0}; 

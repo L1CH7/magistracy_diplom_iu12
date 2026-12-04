@@ -1,5 +1,10 @@
 #include "core/traffic_engine.hpp"
 #include "core/demand_tape.hpp"
+namespace traffic::core {
+extern std::vector<float> g_completed_trip_sec;
+extern double g_completed_tkin_sum;
+extern uint64_t g_completed_tkin_cnt;
+}
 #include "core/strict_cap_detector.hpp"
 #include "common/graph_types.hpp"
 
@@ -84,6 +89,16 @@ struct StrictPriorityMergeTestAccess {
   static data_provider::AgentStatus StatusOf(const TrafficEngine &engine, uint32_t id) {
     return engine.agent_pool_.status[id];
   }
+  static const data_provider::AgentPool &GetPool(const TrafficEngine &engine) {
+    return engine.agent_pool_;
+  }
+  static float EdgeLen(const TrafficEngine &engine, uint32_t e) {
+    return (e < engine.edge_lengths_cache_.size()) ? engine.edge_lengths_cache_[e] : 0.0f;
+  }
+  static uint32_t EdgeCap(const TrafficEngine &engine, uint32_t e) {
+    return (e < engine.edge_gate_capacities_.size()) ? engine.edge_gate_capacities_[e] : 0U;
+  }
+
   static uint32_t VolumeOf(const TrafficEngine &engine, traffic::EdgeID e) {
     return engine.live_edge_volumes_[e];
   }
@@ -511,6 +526,59 @@ struct StrictPriorityMergeTestAccess {
       if (c != 0U) ++b.in_cycle;
     }
     return b;
+  }
+
+  struct SpillbackStats {
+    uint32_t congested_edges = 0U;
+    uint32_t queue_edges = 0U;
+    uint32_t max_spillback_chain = 0U;
+  };
+
+  static SpillbackStats GetSpillbackStats(const TrafficEngine &engine) {
+    SpillbackStats st{};
+    const size_t n = engine.edge_gate_capacities_.size();
+    std::vector<uint8_t> congested(n, 0U);
+    for (size_t e = 0; e < n; ++e) {
+      const uint32_t cap = engine.edge_gate_capacities_[e];
+      const uint32_t vol = (e < engine.live_edge_volumes_.size()) ? engine.live_edge_volumes_[e] : 0U;
+      if (cap > 0U && vol >= cap) {
+        congested[e] = 1U;
+        ++st.congested_edges;
+      }
+      if (engine.queue_edge_volumes_ != nullptr &&
+          engine.queue_edge_volumes_[e].load(std::memory_order_relaxed) > 0U) {
+        ++st.queue_edges;
+      }
+    }
+    if (st.congested_edges > 0U) {
+      const auto &gv = engine.router_manager_.get_view();
+      std::vector<uint8_t> vis(n, 0U);
+      std::vector<uint32_t> stack;
+      for (size_t e = 0; e < n; ++e) {
+        if (!congested[e] || vis[e]) continue;
+        uint32_t comp_size = 0U;
+        vis[e] = 1U;
+        stack.push_back(static_cast<uint32_t>(e));
+        while (!stack.empty()) {
+          const uint32_t u = stack.back();
+          stack.pop_back();
+          ++comp_size;
+          if (u + 1U < gv.row_count && gv.row_ptr != nullptr && gv.col_ind != nullptr) {
+            const uint32_t beg = gv.row_ptr[u];
+            const uint32_t end = gv.row_ptr[u + 1U];
+            for (uint32_t idx = beg; idx < end; ++idx) {
+              const uint32_t v = gv.col_ind[idx];
+              if (v < n && congested[v] && !vis[v]) {
+                vis[v] = 1U;
+                stack.push_back(v);
+              }
+            }
+          }
+        }
+        if (comp_size > st.max_spillback_chain) st.max_spillback_chain = comp_size;
+      }
+    }
+    return st;
   }
 
   static void RunKazanLoadOnlyCheck(TrafficEngine &engine) {
@@ -2391,6 +2459,7 @@ void TestKazanD1Run(uint32_t max_steps, const std::string &out_json) {
         if (!ts_jl.is_open()) ts_jl.open(tsp, std::ios::app);
         const double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         const auto sb = StrictPriorityMergeTestAccess::GetAgentBreakdown(*eng, pool_n);
+        const auto sp = StrictPriorityMergeTestAccess::GetSpillbackStats(*eng);
         const char* ts_mode = std::getenv("TRAFFIC_ONLINE_DUAL_MODE");
         ts_jl << "{\"t\":" << step
               << ",\"pct\":" << std::fixed << std::setprecision(1) << (100.0 * step / 86400.0)
@@ -2400,9 +2469,35 @@ void TestKazanD1Run(uint32_t max_steps, const std::string &out_json) {
               << ",\"in_cycle\":" << sb.in_cycle
               << ",\"cap_hold\":" << sb.cap_hold
               << ",\"teleports\":" << eng->GetTeleportedJamCount()
+              << ",\"congested_edges\":" << sp.congested_edges
+              << ",\"queue_edges\":" << sp.queue_edges
+              << ",\"max_spillback_chain\":" << sp.max_spillback_chain
               << ",\"ms_per_tick\":" << (dt_s * 1000.0 / step)
               << "}\n" << std::flush;
       }
+    }
+    if (step == 75000U && std::getenv("TRAFFIC_DUMP_75K")) {
+      const auto &ap = StrictPriorityMergeTestAccess::GetPool(*eng);
+      std::cout << "[DUMP_75K_AGENTS]\n";
+      int cnt = 0;
+      for (uint32_t id = 0; id < pool_n && cnt < 10; ++id) {
+        if (eng->GetAgentTripFinished(id) != 0U) continue;
+        if (ap.status[id] == data_provider::AgentStatus::ACTIVE_FREE_FLOW &&
+            step > ap.edge_enter_time_sec[id] + 3600U) {
+          const uint32_t e = ap.current_edge[id];
+          const float len = StrictPriorityMergeTestAccess::EdgeLen(*eng, e);
+          const uint32_t cap = StrictPriorityMergeTestAccess::EdgeCap(*eng, e);
+          const uint32_t live = StrictPriorityMergeTestAccess::VolumeOf(*eng, e);
+          std::cout << "  agent=" << id << " e=" << e << " pos=" << ap.pos_meters[id]
+                    << "/" << len << " live=" << live << " cap=" << cap
+                    << " age=" << (step - ap.edge_enter_time_sec[id]) << "\n";
+          ++cnt;
+        }
+      }
+      std::cout << "[DUMP_75K_CONG_EDGES]\n";
+      const auto sp75 = StrictPriorityMergeTestAccess::GetSpillbackStats(*eng);
+      std::cout << "  congested=" << sp75.congested_edges << " queue=" << sp75.queue_edges
+                << " chain=" << sp75.max_spillback_chain << "\n" << std::flush;
     }
     if (step % 900U == 0U) {
       const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -2427,6 +2522,7 @@ void TestKazanD1Run(uint32_t max_steps, const std::string &out_json) {
   }
   const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   const auto b = StrictPriorityMergeTestAccess::GetAgentBreakdown(*eng, pool_n);
+  const auto sp_final = StrictPriorityMergeTestAccess::GetSpillbackStats(*eng);
   const uint32_t unfinished = b.waiting_admission + b.active_free_flow + b.active_queue + b.cap_hold + b.inactive_unfinished;
   const double sum_demand = eng->GetDemandTimeSec();
   const double sum_wait = eng->GetExternalWaitTimeSec();
@@ -2436,6 +2532,20 @@ void TestKazanD1Run(uint32_t max_steps, const std::string &out_json) {
   const uint64_t cap_rel = eng->GetStrictSoCapHeadsReleased();
   const uint64_t tel_jam = eng->GetTeleportedJamCount();
   eng->Stop();
+
+  double p99_trip = 0.0, p999_trip = 0.0, max_trip = 0.0, mean_tkin = 0.0;
+  {
+    auto trips = traffic::core::g_completed_trip_sec;
+    if (!trips.empty()) {
+      std::sort(trips.begin(), trips.end());
+      p99_trip = trips[std::min(trips.size() - 1, static_cast<size_t>(0.99 * trips.size()))];
+      p999_trip = trips[std::min(trips.size() - 1, static_cast<size_t>(0.999 * trips.size()))];
+      max_trip = trips.back();
+    }
+    if (traffic::core::g_completed_tkin_cnt > 0) {
+      mean_tkin = traffic::core::g_completed_tkin_sum / static_cast<double>(traffic::core::g_completed_tkin_cnt);
+    }
+  }
 
   std::ofstream js(out_json, std::ios::trunc);
   js << std::fixed << std::setprecision(3)
@@ -2462,6 +2572,13 @@ void TestKazanD1Run(uint32_t max_steps, const std::string &out_json) {
      << "  \"spawn_rerouted\": " << traffic::core::g_spawn_rerouted.load() << ",\n"
      << "  \"cap_heads_released\": " << cap_rel << ",\n"
      << "  \"teleported_jam_count\": " << tel_jam << ",\n"
+     << "  \"p99_trip_sec\": " << p99_trip << ",\n"
+     << "  \"p999_trip_sec\": " << p999_trip << ",\n"
+     << "  \"max_trip_sec\": " << max_trip << ",\n"
+     << "  \"mean_t_kin_sec\": " << mean_tkin << ",\n"
+     << "  \"congested_edges\": " << sp_final.congested_edges << ",\n"
+     << "  \"queue_edges\": " << sp_final.queue_edges << ",\n"
+     << "  \"max_spillback_chain\": " << sp_final.max_spillback_chain << ",\n"
      << "  \"elapsed_sec\": " << dt << "\n"
      << "}\n";
 

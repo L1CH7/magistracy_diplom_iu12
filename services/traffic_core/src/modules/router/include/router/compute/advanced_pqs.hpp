@@ -3,15 +3,44 @@
 #include <immintrin.h>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <algorithm>
 #include <cassert>
 #include <cstring>
-#include <bit>
+#include <type_traits>
 #include <vector>
 #include "common/graph_types.hpp"
 #include "router/compute/priority_queue.hpp"
 
 namespace traffic::router::compute {
+
+template <typename Queue>
+[[nodiscard]] inline bool ReserveQueue(Queue& queue, size_t capacity) noexcept {
+    if constexpr (std::is_same_v<decltype(queue.reserve(capacity)), bool>) {
+        return queue.reserve(capacity);
+    } else {
+        queue.reserve(capacity);
+        return true;
+    }
+}
+
+template <typename Queue>
+[[nodiscard]] inline bool PushQueue(Queue& queue, traffic::PQElement element) noexcept {
+    if constexpr (std::is_same_v<decltype(queue.push(element)), bool>) {
+        return queue.push(element);
+    } else {
+        queue.push(element);
+        return true;
+    }
+}
+template <typename Queue>
+[[nodiscard]] inline bool QueueOverflowed(const Queue& queue) noexcept {
+    if constexpr (requires { queue.overflowed(); }) {
+        return queue.overflowed();
+    } else {
+        return false;
+    }
+}
 
 namespace details {
     /**
@@ -71,30 +100,53 @@ class alignas(64) Strict8ArySoAEagerHeap {
     static constexpr uint32_t WEIGHT_OFFSET = 15;
     static constexpr uint32_t ELEMENT_OFFSET = 7;
 public:
-    Strict8ArySoAEagerHeap() : size_(0), cap_(0), weights_(nullptr), elements_(nullptr), raw_w_(nullptr), raw_e_(nullptr) {}
+    Strict8ArySoAEagerHeap()
+        : size_(0), cap_(0), weights_(nullptr), elements_(nullptr),
+          raw_w_(nullptr), raw_e_(nullptr), overflowed_(false) {}
     ~Strict8ArySoAEagerHeap() { if (raw_w_) std::free(raw_w_); if (raw_e_) std::free(raw_e_); }
     Strict8ArySoAEagerHeap(const Strict8ArySoAEagerHeap&) = delete;
     Strict8ArySoAEagerHeap& operator=(const Strict8ArySoAEagerHeap&) = delete;
 
-    void reserve(size_t cap) {
-        if (cap <= cap_) return;
-        if (raw_w_) std::free(raw_w_);
-        if (raw_e_) std::free(raw_e_);
-        cap_ = (cap + 31) & ~31;
-        raw_w_ = static_cast<traffic::PathWeight*>(std::aligned_alloc(64, (cap_ + WEIGHT_OFFSET + 64) * 4));
-        raw_e_ = static_cast<traffic::PQElement*>(std::aligned_alloc(64, (cap_ + ELEMENT_OFFSET + 64) * 8));
+    bool reserve(size_t cap) {
+        if (cap <= cap_) return true;
+        constexpr size_t kMaxCapacity = std::numeric_limits<uint32_t>::max() - 31ull;
+        if (cap > kMaxCapacity) return false;
+        const size_t new_cap = (cap + 31) & ~size_t{31};
+        const size_t weight_entries = new_cap + WEIGHT_OFFSET + 64;
+        const size_t element_entries = new_cap + ELEMENT_OFFSET + 64;
+        const size_t weight_bytes = (weight_entries * sizeof(traffic::PathWeight) + 63) & ~size_t{63};
+        const size_t element_bytes = (element_entries * sizeof(traffic::PQElement) + 63) & ~size_t{63};
+        auto *new_raw_w = static_cast<traffic::PathWeight*>(std::aligned_alloc(64, weight_bytes));
+        auto *new_raw_e = static_cast<traffic::PQElement*>(std::aligned_alloc(64, element_bytes));
+        if (!new_raw_w || !new_raw_e) {
+            std::free(new_raw_w);
+            std::free(new_raw_e);
+            return false;
+        }
+        std::fill(new_raw_w, new_raw_w + weight_bytes / sizeof(traffic::PathWeight), 0xFFFFFFFF);
+        std::free(raw_w_);
+        std::free(raw_e_);
+        cap_ = static_cast<uint32_t>(new_cap);
+        raw_w_ = new_raw_w;
+        raw_e_ = new_raw_e;
         weights_ = raw_w_ + WEIGHT_OFFSET;
         elements_ = raw_e_ + ELEMENT_OFFSET;
-        std::fill(raw_w_, raw_w_ + cap_ + WEIGHT_OFFSET + 64, 0xFFFFFFFF);
         size_ = 0;
+        overflowed_ = false;
+        return true;
     }
     inline void clear() noexcept {
         if (raw_w_ && size_ > 0) {
             std::fill(weights_, weights_ + size_ + 8, 0xFFFFFFFF);
         }
         size_ = 0;
+        overflowed_ = false;
     }
-    inline void push(traffic::PQElement el) noexcept {
+    inline bool push(traffic::PQElement el) noexcept {
+        if (size_ >= cap_) {
+            overflowed_ = true;
+            return false;
+        }
         uint32_t idx = size_++;
         traffic::PathWeight ew = el.weight << 3;
         while (idx > 0) {
@@ -106,6 +158,7 @@ public:
         }
         weights_[idx] = ew | (idx ? ((idx - 1) & 7) : 0);
         elements_[idx] = el;
+        return true;
     }
     inline traffic::PQElement pop() noexcept {
         traffic::PQElement top = elements_[0];
@@ -141,8 +194,10 @@ public:
     }
     [[nodiscard]] inline bool empty() const noexcept { return size_ == 0; }
     [[nodiscard]] inline size_t size() const noexcept { return size_; }
+    [[nodiscard]] inline bool overflowed() const noexcept { return overflowed_; }
 private:
     uint32_t size_, cap_; traffic::PathWeight *weights_, *raw_w_; traffic::PQElement *elements_, *raw_e_;
+    bool overflowed_;
 };
 
 /**
@@ -291,26 +346,53 @@ class alignas(64) Strict8ArySoALazyHeap {
     static constexpr uint32_t WEIGHT_OFFSET = 15;
     static constexpr uint32_t ELEMENT_OFFSET = 7;
 public:
-    Strict8ArySoALazyHeap() : size_(0), cap_(0), weights_(nullptr), elements_(nullptr), raw_w_(nullptr), raw_e_(nullptr) {}
+    Strict8ArySoALazyHeap() : size_(0), cap_(0), weights_(nullptr), elements_(nullptr), raw_w_(nullptr), raw_e_(nullptr), overflowed_(false) {}
     ~Strict8ArySoALazyHeap() { if (raw_w_) std::free(raw_w_); if (raw_e_) std::free(raw_e_); }
     Strict8ArySoALazyHeap(const Strict8ArySoALazyHeap&) = delete;
     Strict8ArySoALazyHeap& operator=(const Strict8ArySoALazyHeap&) = delete;
 
-    void reserve(size_t cap) {
-        if (cap <= cap_) return;
-        if (raw_w_) std::free(raw_w_);
-        if (raw_e_) std::free(raw_e_);
-        cap_ = (cap + 31) & ~31;
-        raw_w_ = static_cast<traffic::PathWeight*>(std::aligned_alloc(64, (cap_ + WEIGHT_OFFSET + 64) * 4));
-        raw_e_ = static_cast<traffic::PQElement*>(std::aligned_alloc(64, (cap_ + ELEMENT_OFFSET + 64) * 8));
+    bool reserve(size_t cap) {
+        if (cap <= cap_) return true;
+        constexpr size_t kMaxCapacity = std::numeric_limits<uint32_t>::max() - 31ull;
+        if (cap > kMaxCapacity) return false;
+        const size_t new_cap = (cap + 31) & ~size_t{31};
+        constexpr size_t kMaxBytes = std::numeric_limits<size_t>::max();
+        if (new_cap > kMaxBytes - WEIGHT_OFFSET - 64 ||
+            new_cap > kMaxBytes - ELEMENT_OFFSET - 64) return false;
+        const size_t weight_entries = new_cap + WEIGHT_OFFSET + 64;
+        const size_t element_entries = new_cap + ELEMENT_OFFSET + 64;
+        if (weight_entries > (kMaxBytes - 63) / sizeof(traffic::PathWeight) ||
+            element_entries > (kMaxBytes - 63) / sizeof(traffic::PQElement)) return false;
+        const size_t weight_bytes = (weight_entries * sizeof(traffic::PathWeight) + 63) & ~size_t{63};
+        const size_t element_bytes = (element_entries * sizeof(traffic::PQElement) + 63) & ~size_t{63};
+        auto* new_raw_w = static_cast<traffic::PathWeight*>(std::aligned_alloc(64, weight_bytes));
+        auto* new_raw_e = static_cast<traffic::PQElement*>(std::aligned_alloc(64, element_bytes));
+        if (!new_raw_w || !new_raw_e) {
+            std::free(new_raw_w);
+            std::free(new_raw_e);
+            return false;
+        }
+        std::fill(new_raw_w, new_raw_w + weight_bytes / sizeof(traffic::PathWeight), 0xFFFFFFFF);
+        std::free(raw_w_);
+        std::free(raw_e_);
+        cap_ = new_cap;
+        raw_w_ = new_raw_w;
+        raw_e_ = new_raw_e;
         weights_ = raw_w_ + WEIGHT_OFFSET;
         elements_ = raw_e_ + ELEMENT_OFFSET;
         size_ = 0;
+        overflowed_ = false;
+        return true;
     }
     inline void clear() noexcept {
         size_ = 0;
+        overflowed_ = false;
     }
-    inline void push(traffic::PQElement el) noexcept {
+    inline bool push(traffic::PQElement el) noexcept {
+        if (size_ >= cap_) {
+            overflowed_ = true;
+            return false;
+        }
         uint32_t idx = size_++;
         traffic::PathWeight ew = el.weight << 3;
         while (idx > 0) {
@@ -322,6 +404,7 @@ public:
         }
         weights_[idx] = ew | (idx ? ((idx - 1) & 7) : 0);
         elements_[idx] = el;
+        return true;
     }
     inline traffic::PQElement pop() noexcept {
         traffic::PQElement top = elements_[0];
@@ -368,8 +451,10 @@ public:
     }
     [[nodiscard]] inline bool empty() const noexcept { return size_ == 0; }
     [[nodiscard]] inline size_t size() const noexcept { return size_; }
+    [[nodiscard]] inline bool overflowed() const noexcept { return overflowed_; }
 private:
     uint32_t size_, cap_; traffic::PathWeight *weights_, *raw_w_; traffic::PQElement *elements_, *raw_e_;
+    bool overflowed_;
 };
 
 /**

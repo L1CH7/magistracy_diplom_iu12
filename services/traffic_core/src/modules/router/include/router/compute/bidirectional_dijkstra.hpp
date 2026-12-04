@@ -40,8 +40,8 @@ public:
         parents_f_.resize(max_nodes, traffic::INVALID_NODE);
         parents_b_.resize(max_nodes, traffic::INVALID_NODE);
         
-        pq_f_.reserve(max_nodes);
-        pq_b_.reserve(max_nodes);
+        capacity_ok_ = ReserveQueue(pq_f_, max_nodes) &&
+                       ReserveQueue(pq_b_, max_nodes);
     }
 
     template<bool TrafficEnabled, bool ProfileEnabled>
@@ -56,6 +56,10 @@ public:
         traffic::RoutingResult result;
         result.path.reserve(1024);
         result.etas.reserve(1024);
+        if (!capacity_ok_) {
+            result.total_weight = traffic::INF_WEIGHT;
+            return result;
+        }
         if (source == target) {
             result.total_weight = 0;
             result.path = {source};
@@ -80,8 +84,10 @@ public:
         pq_f_.clear();
         pq_b_.clear();
 
-        pq_f_.push({0, source});
-        pq_b_.push({0, target});
+        if (!PushQueue(pq_f_, {0, source}) || !PushQueue(pq_b_, {0, target})) {
+            result.total_weight = traffic::INF_WEIGHT;
+            return result;
+        }
 
         traffic::PathWeight best_w = traffic::INF_WEIGHT;
         traffic::NodeID meeting_node = traffic::INVALID_NODE;
@@ -108,7 +114,10 @@ public:
                         hot_states_f_[v].g_score = new_g;
                         hot_states_f_[v].visit_id = current_visit_id_;
                         parents_f_[v] = u;
-                        pq_f_.push({new_g, v});
+                        if (!PushQueue(pq_f_, {new_g, v})) {
+                            result.total_weight = traffic::INF_WEIGHT;
+                            return result;
+                        }
 
                         // Check meeting
                         if (hot_states_b_[v].visit_id == current_visit_id_) {
@@ -139,7 +148,10 @@ public:
                         hot_states_b_[v].g_score = new_g;
                         hot_states_b_[v].visit_id = current_visit_id_;
                         parents_b_[v] = u;
-                        pq_b_.push({new_g, v});
+                        if (!PushQueue(pq_b_, {new_g, v})) {
+                            result.total_weight = traffic::INF_WEIGHT;
+                            return result;
+                        }
 
                         // Check meeting
                         if (hot_states_f_[v].visit_id == current_visit_id_) {
@@ -216,6 +228,7 @@ private:
     std::vector<HotNodeState> hot_states_b_;
     std::vector<traffic::NodeID> parents_f_;
     std::vector<traffic::NodeID> parents_b_;
+    bool capacity_ok_ = false;
     PriorityQueueType pq_f_;
     PriorityQueueType pq_b_;
     traffic::PointCount current_visit_id_ = 0;

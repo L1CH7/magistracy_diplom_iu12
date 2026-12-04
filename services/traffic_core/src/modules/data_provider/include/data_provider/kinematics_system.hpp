@@ -346,20 +346,12 @@ public:
 
         if (next_idx < route.size()) {
           traffic::EdgeID next_edge = route[next_idx];
-          if (ctx.lane_credit && old_edge < ctx.edge_count) {
-            if (ctx.lane_credit_last_time && ctx.lane_credit_now > ctx.lane_credit_last_time[old_edge]) {
-              const uint32_t lanes_e = (ctx.edge_attributes != nullptr) ? std::max<uint32_t>(1u, ctx.edge_attributes[old_edge].lanes) : 1u;
-              const double max_burst = static_cast<double>(lanes_e);
-              ctx.lane_credit[old_edge] = std::min(max_burst, ctx.lane_credit[old_edge] + (static_cast<double>(lanes_e) / 1.8) * (ctx.lane_credit_now - ctx.lane_credit_last_time[old_edge]));
-              ctx.lane_credit_last_time[old_edge] = ctx.lane_credit_now;
-            }
-            if (ctx.lane_credit[old_edge] < 1.0) {
+          if (ctx.lane_credit && old_edge < ctx.edge_count && ctx.lane_credit[old_edge] < 1.0) {
             pool_.route_progress_idx[agent_idx]--;
             pool_.pos_meters[agent_idx] = edge_len;
             pool_.velocity_mps[agent_idx] = 0.0f;
             blocked = true;
             break;
-            }
           }
 
           // Prefetch attributes and volumes of the subsequent edge in the route
@@ -619,18 +611,9 @@ public:
   }
 
 private:
-  public:
-  [[nodiscard]] const StrictFifoGeometry* TakeStrictGeomIfValid() noexcept {
-    if (!last_strict_geom_valid_) return nullptr;
-    last_strict_geom_valid_ = false;
-    return &last_strict_geom_;
-  }
-  private:
-
   [[nodiscard]] bool AdvanceStrict(float dt, const PhysicsContext &ctx) {
-    last_strict_geom_valid_ = false;
     if (!std::isfinite(dt) || dt < 0.0f || !pool_.transition_queue.empty()) return false;
-    auto &local_geom = last_strict_geom_;
+    static thread_local StrictFifoGeometry local_geom;
     if (ctx.active_agents != nullptr && !ctx.active_agents->empty()) {
       if (!local_geom.Build(pool_, ctx.edge_count, *ctx.active_agents)) return false;
     } else {
@@ -664,7 +647,6 @@ private:
         leader = id;
       }
     }
-    last_strict_geom_valid_ = true;
     return true;
   }
 
@@ -903,8 +885,6 @@ private:
   RouteArena &arena_;
   DeadlockMitigationSystem mitigation_system_;
   std::vector<TransitionTiming> transition_timing_;
-  StrictFifoGeometry last_strict_geom_;
-  bool last_strict_geom_valid_ = false;
 };
 
 } // namespace traffic::data_provider

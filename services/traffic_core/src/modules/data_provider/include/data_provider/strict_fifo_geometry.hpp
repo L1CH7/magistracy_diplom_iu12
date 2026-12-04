@@ -82,6 +82,7 @@ struct StrictFifoGeometry {
     for (uint32_t id : owners) {
       const auto edge = pool.current_edge[id];
       const auto leader = tail[edge];
+      if (leader == kNone) touched_edges_.push_back(edge);
       if (leader != kNone &&
           static_cast<double>(pool.pos_meters[leader]) - pool.pos_meters[id] < EdgeGap(edge))
         return false;

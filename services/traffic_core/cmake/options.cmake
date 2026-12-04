@@ -2,8 +2,10 @@
 # These constants are evaluated at compile time for loop unrolling and structural alignment.
 # Reference: plans/NAV MAS Plan sem2 1.0.md & .agents/rules/04_cmake_and_config.md
 
-set(TRAFFIC_NUM_BUCKETS 24 CACHE STRING "Number of 5-minute time buckets")
-set(TRAFFIC_SLOT_SEC 300 CACHE STRING "Length of one bucket in seconds")
+set(TRAFFIC_NUM_BUCKETS 32 CACHE STRING "Number of one-hour forecast slots at 112.5 seconds")
+set(TRAFFIC_SLOT_SEC 112 CACHE STRING "Legacy integer slot metadata; use TRAFFIC_SLOT_WIDTH_TENTHS_SEC for physics")
+set(TRAFFIC_BUCKETS_PER_HOUR 32 CACHE STRING "Number of forecast intervals per hour")
+set(TRAFFIC_SLOT_WIDTH_TENTHS_SEC 1125 CACHE STRING "Exact forecast interval width in tenths of a second")
 set(TRAFFIC_TOTAL_LANDMARKS 16 CACHE STRING "Total number of ALT landmarks in the graph")
 set(TRAFFIC_ACTIVE_LANDMARKS 4 CACHE STRING "Number of active ALT landmarks per query")
 set(TRAFFIC_CACHE_LINE_SIZE 64 CACHE STRING "CPU Cache Line Size in bytes for alignments")
@@ -54,6 +56,8 @@ include(${CMAKE_CURRENT_LIST_DIR}/thread-affinity.cmake)
 add_compile_definitions(
     TRAFFIC_NUM_BUCKETS=${TRAFFIC_NUM_BUCKETS}
     TRAFFIC_SLOT_SEC=${TRAFFIC_SLOT_SEC}
+    TRAFFIC_BUCKETS_PER_HOUR=${TRAFFIC_BUCKETS_PER_HOUR}
+    TRAFFIC_SLOT_WIDTH_TENTHS_SEC=${TRAFFIC_SLOT_WIDTH_TENTHS_SEC}
     TRAFFIC_TOTAL_LANDMARKS=${TRAFFIC_TOTAL_LANDMARKS}
     TRAFFIC_ACTIVE_LANDMARKS=${TRAFFIC_ACTIVE_LANDMARKS}
     TRAFFIC_CACHE_LINE_SIZE=${TRAFFIC_CACHE_LINE_SIZE}
