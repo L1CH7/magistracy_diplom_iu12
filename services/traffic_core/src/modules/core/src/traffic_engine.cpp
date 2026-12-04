@@ -26,7 +26,7 @@
 #endif
 #include <queue>
 #include "/var/tmp/scratch/online-dual-pibt-mld/mld_simd_router.hpp"
-#include "/home/lich/dev/bmstu/diplom-iu12/magistracy-diplom-iu12/services/traffic_core/src/modules/router/include/router/compute/cch_elim_tree_router.hpp"
+#include "router/compute/cch_elim_tree_router.hpp"
 #include <omp.h>
 
 namespace {
@@ -227,7 +227,15 @@ struct OnlineDualController {
       cch_targets = std::move(g_raw.targets);
       cch_wt_cs.assign(cch_targets.size(), 400);
       cch_router.Build(n_edges, cch_offsets, cch_targets, g_raw.cx, g_raw.cy);
+      for (uint32_t u = 0; u < n_edges; ++u) {
+        for (uint32_t ei = cch_offsets[u]; ei < cch_offsets[u + 1]; ++ei) {
+          uint32_t v = cch_targets[ei];
+          double w = (v < weights.size() && weights[v] > 0.0) ? weights[v] : 4.0;
+          cch_wt_cs[ei] = static_cast<uint32_t>(std::max(1.0, std::min(1e7, w * 100.0)));
+        }
+      }
       int nt = std::max(1, omp_get_max_threads());
+      cch_router.Customize(cch_offsets, cch_targets, cch_wt_cs, nt);
       cch_wss.resize(nt);
       for (int ti = 0; ti < nt; ++ti) cch_wss[ti].Init(n_edges);
       cch_built = true;

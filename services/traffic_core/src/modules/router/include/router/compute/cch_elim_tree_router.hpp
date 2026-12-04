@@ -114,11 +114,12 @@ class CchElimTreeRouter {
     std::fill(up_packed_.begin(), up_packed_.end(), inf_pack);
     std::fill(down_packed_.begin(), down_packed_.end(), inf_pack);
 
+    const bool edge_weights = (w_node.size() == targets.size());
     for (uint32_t old_u = 0; old_u < n_; ++old_u) {
       uint32_t u = rank_[old_u];
-      uint32_t w = w_node[old_u];
-      uint64_t p_val = Pack(w, kNoMid);
       for (uint32_t e = offsets[old_u]; e < offsets[old_u + 1]; ++e) {
+        uint32_t w = edge_weights ? w_node[e] : w_node[old_u];
+        uint64_t p_val = Pack(w, kNoMid);
         uint32_t v = rank_[targets[e]];
         if (u < v) {
           uint32_t pos = FindEdge(u, v);
@@ -216,6 +217,7 @@ class CchElimTreeRouter {
     for (size_t i = 0; i + 1 < fwd_chain.size(); ++i) {
       UnpackUp(fwd_chain[i], fwd_chain[i + 1], out_path);
     }
+    const size_t after_fwd = out_path.size();
     for (uint32_t u = meet; u != t && u != UINT32_MAX; u = ws.parent_b[u]) {
       UnpackDown(ws.parent_b[u], u, out_path);
     }
