@@ -70,6 +70,7 @@ struct OnlineDualController {
   bool due_routes_loaded = false;
   std::unordered_map<uint32_t, std::vector<uint32_t>> due_routes_in;
   std::unordered_map<uint32_t, std::vector<uint32_t>> due_routes_out;
+  std::vector<double> scf_ema_w;
 
   std::vector<uint32_t> wardrop_agent_orig;
   std::vector<uint32_t> wardrop_agent_dest;
@@ -144,6 +145,7 @@ struct OnlineDualController {
     else if (ms == "queue_exact_so") mode = 7;
     else if (ms == "local_gating_t6_so") mode = 8;
     else if (ms == "due") mode = 9;
+    else if (ms == "t7_lead_so") mode = 17;
     else { mode = 0; return; }
     if (mode == 9 && !due_routes_loaded) {
       due_routes_loaded = true;
@@ -305,10 +307,19 @@ struct OnlineDualController {
             const double q_e = static_cast<double>(std::max<uint32_t>(1u, a.lanes)) / 1.8;
             const double q_vol = (ctx.queue_volumes != nullptr) ? static_cast<double>(ctx.queue_volumes[e]) : 0.0;
             weights[e] = t_free + (q_vol + occ) / q_e;
-          } else if (mode == 7 || mode == 8) {
+          } else if (mode == 7 || mode == 8 || mode == 17) {
             const double q_e = static_cast<double>(std::max<uint32_t>(1u, a.lanes)) / 1.8;
             const double q_vol = (ctx.queue_volumes != nullptr) ? static_cast<double>(ctx.queue_volumes[e]) : 0.0;
-            weights[e] = t_free + (2.0 * q_vol) / q_e;
+            double w_t7 = t_free + (2.0 * q_vol) / q_e;
+            if (mode == 17) {
+              if (scf_ema_w.size() != n_edges) scf_ema_w.assign(n_edges, 0.0);
+              const double w_prev = scf_ema_w[e];
+              scf_ema_w[e] = w_t7;
+              if (w_prev > 0.0 && dt > 0) {
+                w_t7 += t_free * std::max(0.0, (w_t7 - w_prev) / static_cast<double>(dt));
+              }
+            }
+            weights[e] = w_t7;
           } else if (mode == 4) {
             const auto cost_e = traffic::physics::ComputeHyperbolicEdgeCost(
                 static_cast<float>(occ), static_cast<float>(t_free),
@@ -2684,7 +2695,7 @@ void TrafficEngine::AdmitWaitingAgents() {
     const uint32_t capacity = (first_edge < edge_gate_capacities_.size())
         ? edge_gate_capacities_[first_edge]
         : std::max(1u, router_manager_.get_edge_physical_capacity(first_edge));
-    if (g_online_dual.mode == 8) {
+    if (g_online_dual.mode == 8 || g_online_dual.mode == 17) {
       auto calc_n_crit = [&](uint32_t e_id) -> uint32_t {
         const uint32_t g_e = (e_id < edge_gate_capacities_.size())
             ? edge_gate_capacities_[e_id]
