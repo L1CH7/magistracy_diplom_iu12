@@ -2363,7 +2363,7 @@ void TrafficEngine::HandleResponses() {
                                     live_edge_volumes_, edge_gate_capacities_);
         }
         if (g_online_dual.cch_built &&
-            (g_online_dual.mode == 9 || (g_online_dual.mode == 1 && g_online_dual.use_cch)) &&
+            (g_online_dual.mode == 9 || (g_online_dual.mode >= 1 && g_online_dual.use_cch)) &&
             r.path_len >= 1) {
           std::vector<uint32_t> cch_path;
           bool keep_old = false;
