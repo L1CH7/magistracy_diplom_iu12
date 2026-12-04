@@ -25,7 +25,7 @@
 #include <sched.h>
 #endif
 #include <queue>
-#include "/var/tmp/scratch/online-dual-pibt-mld/mld_simd_router.hpp"
+#include "router/compute/mld_simd_router_online.hpp"
 #include "router/compute/cch_elim_tree_router.hpp"
 #include <omp.h>
 
@@ -347,49 +347,6 @@ struct OnlineDualController {
             const double n_crit = std::min(g_e, q_e * t_free);
             tau[e] = std::max(0.0, tau[e] + dt * (occ - n_crit) / g_e);
             weights[e] = t_free + tau[e];
-          }
-        }
-      }
-      if (mode == 4 && ctx.graph_view) {
-        static const double alpha_bp = []() {
-          const char* env = std::getenv("TRAFFIC_DUAL_ALPHA_BP");
-          return env ? std::strtod(env, nullptr) : 0.25;
-        }();
-        if (alpha_bp > 0.0) {
-          for (uint32_t e = 0; e < n_edges; ++e) {
-            double sum_w_tau = 0.0;
-            double sum_w = 0.0;
-            for (uint32_t ei = ctx.graph_view->row_ptr[e]; ei < ctx.graph_view->row_ptr[e + 1]; ++ei) {
-              const uint32_t v = ctx.graph_view->col_ind[ei];
-              if (v < n_edges) {
-                const double w_v = (ctx.edge_attributes != nullptr)
-                    ? static_cast<double>(std::max<uint32_t>(1u, ctx.edge_attributes[v].lanes))
-                    : 1.0;
-                sum_w_tau += w_v * tau[v];
-                sum_w += w_v;
-              }
-            }
-            const double down_bp = (sum_w > 0.0) ? (sum_w_tau / sum_w) : 0.0;
-            weights[e] = t_free_vec[e] + tau[e] + alpha_bp * down_bp;
-            static const bool waffle_iron = []() {
-              const char* env = std::getenv("TRAFFIC_WAFFLE_IRON");
-              return env && std::atoi(env) != 0;
-            }();
-            if (waffle_iron && e < gate_caps.size() && e < live_counts.size()) {
-              const uint32_t cap_e = gate_caps[e];
-              const uint32_t occ_e = live_counts[e];
-              if (occ_e + 1 >= cap_e) {
-                bool all_out_full = true;
-                for (uint32_t ei = ctx.graph_view->row_ptr[e]; ei < ctx.graph_view->row_ptr[e + 1]; ++ei) {
-                  const uint32_t v = ctx.graph_view->col_ind[ei];
-                  if (v < n_edges && v < gate_caps.size() && v < live_counts.size() && live_counts[v] < gate_caps[v]) {
-                    all_out_full = false;
-                    break;
-                  }
-                }
-                if (all_out_full) weights[e] += 10000.0;
-              }
-            }
           }
         }
       }
@@ -2429,7 +2386,7 @@ void TrafficEngine::HandleResponses() {
           auto& ws = g_online_dual.cch_wss[0];
           if ((keep_old || g_online_dual.cch_router.QueryPath(ws, orig_e, dest_e, cch_path)) &&
               !cch_path.empty() && cch_path.size() <= std::numeric_limits<uint16_t>::max()) {
-            if (g_online_dual.mode == 9) g_online_dual.due_routes_out[id] = cch_path;
+            if (g_online_dual.mode == 9 || g_online_dual.mode == 1) g_online_dual.due_routes_out[id] = cch_path;
             std::vector<uint32_t> cch_etas(cch_path.size());
             std::vector<uint32_t> cch_exits(cch_path.size());
             double cur_t = static_cast<double>(r.edge_etas_sec[0]);
@@ -4140,7 +4097,8 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
                 auto tq1 = std::chrono::steady_clock::now();
                 g_online_dual.prof_query_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(tq1 - tq0).count();
                 if (d_cs < traffic::router::CchElimTreeRouter::kInfDist) {
-                  double cost = static_cast<double>(d_cs) * 0.01;
+                  double cost = static_cast<double>(d_cs) * 0.01 +
+                      ((h < g_online_dual.weights.size()) ? g_online_dual.weights[h] : 0.0);
                   if (cost < best_cost) {
                     static thread_local std::vector<uint32_t> p;
                     p.clear();
