@@ -1,4 +1,5 @@
 #include "core/traffic_engine.hpp"
+namespace traffic::core { double ComputeWardropRelativeGap(); double ComputeWardropRelativeGapPos(); }
 #include "core/demand_tape.hpp"
 namespace traffic::core {
 extern std::vector<float> g_completed_trip_sec;
@@ -2579,6 +2580,8 @@ void TestKazanD1Run(uint32_t max_steps, const std::string &out_json) {
      << "  \"congested_edges\": " << sp_final.congested_edges << ",\n"
      << "  \"queue_edges\": " << sp_final.queue_edges << ",\n"
      << "  \"max_spillback_chain\": " << sp_final.max_spillback_chain << ",\n"
+     << "  \"wardrop_relative_gap\": " << traffic::core::ComputeWardropRelativeGap() << ",\n"
+     << "  \"wardrop_relative_gap_pos\": " << traffic::core::ComputeWardropRelativeGapPos() << ",\n"
      << "  \"elapsed_sec\": " << dt << "\n"
      << "}\n";
 
