@@ -30,6 +30,12 @@
 #endif
 
 #include "core/traffic_engine.hpp"
+namespace traffic::core {
+extern std::atomic<uint64_t> g_scc_detected;
+extern std::atomic<uint64_t> g_yield_success;
+extern std::atomic<uint64_t> g_enroute_detour;
+extern std::atomic<uint64_t> g_siphon_blocks;
+}
 #include "data_provider/scenario_generator.hpp"
 #include <toml++/toml.h>
 
@@ -218,6 +224,7 @@ int main( int argc, char ** argv ) try
     float accel = 1000.0f;
     uint32_t duration_sim_sec = 600;
     std::string data_path = "/app/data";
+    std::string scenario_path;
     uint32_t affinity_sim = 1;
     bool use_affinity = true;
     uint32_t chaos_percent = 0;
@@ -250,10 +257,11 @@ int main( int argc, char ** argv ) try
     {
         const auto config = toml::parse_file( config_path );
         const std::unordered_set< std::string_view > allowed = {
-            "agents", "asf", "accel", "duration", "data", "affinity_sim", "use_affinity",
+            "agents", "asf", "accel", "duration", "data", "scenario", "affinity_sim", "use_affinity",
             "chaos", "wp_dist", "policy", "seed", "dt", "json", "forecast_mode", "demand_mode", "demand_tape",
             "strict_so", "strict_so_buffer", "strict_so_update_every_frames",
-            "strict_so_flow_threshold", "strict_so_split_denominator", "strict_so_stall_patience"
+            "strict_so_flow_threshold", "strict_so_split_denominator", "strict_so_stall_patience",
+            "single_fifo_ignore_lanes"
         };
         for( const auto & [key, value] : config )
         {
@@ -265,6 +273,7 @@ int main( int argc, char ** argv ) try
         ReadConfigValue( config, "accel", accel );
         ReadConfigValue( config, "duration", duration_sim_sec );
         ReadConfigValue( config, "data", data_path );
+        ReadConfigValue( config, "scenario", scenario_path );
         ReadConfigValue( config, "affinity_sim", affinity_sim );
         ReadConfigValue( config, "use_affinity", use_affinity );
         ReadConfigValue( config, "chaos", chaos_percent );
@@ -274,7 +283,7 @@ int main( int argc, char ** argv ) try
         ReadConfigValue( config, "demand_tape", demand_tape_path );
 
         // Strict SO mode (этап 5, изолированный флаг; дефолт выключен).
-        traffic::router::compute::StrictSoConfig strict_so_cfg;
+        // Используем объект из внешней области: после разбора он передаётся в engine.
         ReadConfigValue( config, "strict_so", strict_so_cfg.enabled );
         std::string strict_so_buffer;
         ReadConfigValue( config, "strict_so_buffer", strict_so_buffer );
@@ -288,6 +297,14 @@ int main( int argc, char ** argv ) try
         ReadConfigValue( config, "strict_so_flow_threshold", strict_so_cfg.msa_flow_change_threshold );
         ReadConfigValue( config, "strict_so_split_denominator", strict_so_cfg.msa_split_denominator );
         ReadConfigValue( config, "strict_so_stall_patience", strict_so_cfg.msa_stall_patience );
+        ReadConfigValue( config, "single_fifo_ignore_lanes", strict_so_cfg.single_fifo_ignore_lanes );
+        strict_so_cfg.strict_priority_round_v2 = true;
+        if( strict_so_cfg.single_fifo_ignore_lanes &&
+            ( !strict_so_cfg.enabled ||
+              strict_so_cfg.buffer_mode != traffic::router::compute::StrictSoConfig::BufferMode::kCap ) )
+        {
+            throw std::invalid_argument( "single_fifo_ignore_lanes требует strict_so=true и strict_so_buffer=cap" );
+        }
 
         if( config.contains( "forecast_mode" ) && forecast_mode != "rolling_edge_occupancy" )
             throw std::invalid_argument( "Этот исполняемый файл поддерживает только forecast_mode=rolling_edge_occupancy" );
@@ -311,6 +328,8 @@ int main( int argc, char ** argv ) try
         const auto parent = std::filesystem::absolute( config_path ).parent_path();
         if( config.contains( "data" ) && std::filesystem::path( data_path ).is_relative() )
             data_path = (parent / data_path).lexically_normal().string();
+        if( config.contains( "scenario" ) && !scenario_path.empty() && std::filesystem::path( scenario_path ).is_relative() )
+            scenario_path = (parent / scenario_path).lexically_normal().string();
         if( !json_path.empty() && std::filesystem::path( json_path ).is_relative() )
             json_path = (parent / json_path).lexically_normal().string();
     }
@@ -335,7 +354,7 @@ int main( int argc, char ** argv ) try
         if( arg == "--validate-config" ) { validate_config = true; continue; }
         if( arg == "--help" )
         {
-            std::cout << "simulation_benchmark --config run.toml [--policy td_alt|oracle_ue|oracle_so] [--forecast_mode rolling_edge_occupancy] [--demand_mode closed_loop|record|fixed_replay] [--demand_tape PATH] [--json result.json]\n"
+            std::cout << "simulation_benchmark --config run.toml [--policy td_alt|oracle_ue|oracle_so] [--forecast_mode rolling_edge_occupancy] [--demand_mode closed_loop|record|fixed_replay] [--demand_tape PATH] [--scenario PATH] [--json result.json]\n"
                          "  Алиасы policy: ue, so\n"
                          "  --validate-config  Проверка параметров без загрузки графа\n";
             return 0;
@@ -351,6 +370,7 @@ int main( int argc, char ** argv ) try
         else if( arg == "--use_affinity" ) use_affinity = parse_uint( value, 1 ) != 0;
         else if( arg == "--chaos" ) chaos_percent = parse_uint( value, 100 );
         else if( arg == "--data" ) data_path = value;
+        else if( arg == "--scenario" ) scenario_path = value;
         else if( arg == "--policy" ) policy_value = value;
         else if( arg == "--demand_mode" ) demand_mode = value;
         else if( arg == "--demand_tape" ) demand_tape_path = value;
@@ -377,6 +397,8 @@ int main( int argc, char ** argv ) try
     if( num_agents == 0 || asf == 0 || duration_sim_sec == 0 || !std::isfinite( dt ) ||
         dt <= 0 || !std::isfinite( accel ) || accel <= 0 || chaos_percent > 100 )
         throw std::invalid_argument( "agents, asf, duration, dt, accel должны быть положительными и конечными" );
+    if( !scenario_path.empty() && !std::filesystem::is_regular_file( scenario_path ) )
+        throw std::invalid_argument( "scenario: файл не найден или не является обычным файлом: " + scenario_path );
     if( wp_dist.empty() || wp_dist.size() > 15 ||
         !std::all_of( wp_dist.begin(), wp_dist.end(), []( double w ) { return std::isfinite( w ) && w >= 0; } ) ||
         !std::isfinite( std::accumulate( wp_dist.begin(), wp_dist.end(), 0.0 ) ) ||
@@ -387,7 +409,7 @@ int main( int argc, char ** argv ) try
         std::cout << "{\"policy\":\"" << PolicyName( policy ) << "\",\"agents\":" << num_agents
                   << ",\"seed\":" << seed << ",\"dt\":" << dt
                   << ",\"duration\":" << duration_sim_sec << ",\"asf\":" << asf
-                  << ",\"demand_mode\":\"" << demand_mode << "\",\"demand_tape\":\"" << JsonEscape( demand_tape_path ) << "\",\"forecast_mode\":\"" << forecast_mode << "\""
+                  << ",\"demand_mode\":\"" << demand_mode << "\",\"demand_tape\":\"" << JsonEscape( demand_tape_path ) << "\",\"scenario\":\"" << JsonEscape( scenario_path ) << "\",\"forecast_mode\":\"" << forecast_mode << "\""
                   << ",\"demand_tape_hash\":null,\"forecast\":";
         WriteForecastMetadata( std::cout );
         std::cout << ",\"data\":\"" << JsonEscape( data_path ) << "\",\"json\":\"" << JsonEscape( json_path ) << "\"}\n";
@@ -424,6 +446,7 @@ int main( int argc, char ** argv ) try
     for( size_t i = 0; i < wp_dist.size(); ++i ) std::cout << wp_dist[ i ] << ( i == wp_dist.size() - 1 ? "" : "," );
     std::cout << std::endl;
     std::cout << " Data:     " << data_path << std::endl;
+    std::cout << " Scenario: " << (scenario_path.empty() ? "default" : scenario_path) << std::endl;
     std::cout << " Policy:   " << PolicyName( policy ) << std::endl;
     std::cout << " Seed:     " << seed << std::endl;
     std::cout << " Demand:   " << demand_mode << std::endl;
@@ -451,7 +474,7 @@ int main( int argc, char ** argv ) try
     BenchmarkHeartbeat heartbeat( duration_sim_sec );
     auto init_start_wall = std::chrono::steady_clock::now();
     std::cout << " [1/3] Loading Graphs from: " << data_path << "..." << std::flush;
-    auto init_status = engine.Init( data_path );
+    auto init_status = engine.Init( data_path, scenario_path );
     if( !init_status )
     {
         std::cerr << "\nFailed to initialize engine: " << init_status.error() << std::endl;
@@ -528,7 +551,7 @@ int main( int argc, char ** argv ) try
         const auto & pool = engine.GetAgentPool();
         for( size_t i = 0; i < pool.status.size(); ++i )
         {
-            if( pool.status[i] != AgentStatus::ACTIVE_FREE_FLOW && pool.status[i] != AgentStatus::ACTIVE_QUEUE ) continue;
+            if( !pool.IsPhysicalDriving(i) && pool.status[i] != AgentStatus::CAP_HOLD ) continue;
             ++physical_agents;
             if( pool.status[i] == AgentStatus::ACTIVE_FREE_FLOW ) ++physical_free_flow;
             else ++physical_queue;
@@ -562,7 +585,10 @@ int main( int argc, char ** argv ) try
             if( live > 0 ) ++used_edges;
             if( attributes && attributes->visual_capacity > 0 ) instant_max_load = std::max(
                 instant_max_load, static_cast<double>(live) / attributes->visual_capacity );
-            if( attributes && live > std::max<uint32_t>( 1, attributes->jam_capacity ) ) ++over_jam_edges;
+            const uint32_t gate_cap = ( attributes && strict_so_cfg.single_fifo_ignore_lanes )
+                ? traffic::data_provider::ComputeSingleFifoGateCapacity( attributes->length_m )
+                : ( attributes ? std::max<uint32_t>( 1, attributes->jam_capacity ) : 1u );
+            if( attributes && live > gate_cap ) ++over_jam_edges;
         }
         const uint64_t error = occupancy > physical_agents ? occupancy - physical_agents : physical_agents - occupancy;
         max_occupancy_error = std::max( max_occupancy_error, error );
@@ -617,7 +643,10 @@ int main( int argc, char ** argv ) try
     for( size_t e = 0; e < engine.GetMaxLiveVolumes().size(); ++e )
     {
         const auto * attrs = engine.GetRouterManager().get_edge_attributes( e );
-        if( attrs && engine.GetLiveVolumes()[e] > attrs->jam_capacity ) ++initial_over_jam_edges;
+        const uint32_t gate_cap = ( attrs && strict_so_cfg.single_fifo_ignore_lanes )
+            ? traffic::data_provider::ComputeSingleFifoGateCapacity( attrs->length_m )
+            : ( attrs ? std::max<uint32_t>( 1, attrs->jam_capacity ) : 1u );
+        if( attrs && engine.GetLiveVolumes()[e] > gate_cap ) ++initial_over_jam_edges;
     }
 
     std::mt19937 chaos_gen( seed ^ 0x9E3779B9u );
@@ -626,6 +655,7 @@ int main( int argc, char ** argv ) try
     auto start_wall = std::chrono::steady_clock::now();
     auto last_progress = start_wall;
     heartbeat.SetPhase( "simulation" );
+    engine.DisableMprForTest();
     std::cout << " Симуляция началась..." << std::endl;
 
     while( engine.GetCurrentSimTime() < duration_sim_sec && !g_signal_received.load() )
@@ -805,6 +835,14 @@ int main( int argc, char ** argv ) try
             return 1;
         }
         json << "{\n"
+             << "  \"finished_count\": " << engine.GetTotalCompletedRoutes() << ",\n"
+             << "  \"scc_detected\": " << traffic::core::g_scc_detected.load() << ",\n"
+             << "  \"siphon_blocks\": " << traffic::core::g_siphon_blocks.load() << ",\n"
+             << "  \"yield_success\": " << traffic::core::g_yield_success.load() << ",\n"
+             << "  \"enroute_detour\": " << traffic::core::g_enroute_detour.load() << ",\n"
+             << "  \"sum_demand_time_sec\": " << engine.GetDemandTimeSec() << ",\n"
+             << "  \"sum_external_wait_sec\": " << engine.GetExternalWaitTimeSec() << ",\n"
+             << "  \"sum_travel_time\": " << engine.GetTotalTravelTimeSec() << ",\n"
              << "  \"schema_version\": 1,\n"
              << "  \"policy\": \"" << PolicyName( policy ) << "\",\n"
              << "  \"forecast_mode\": \"" << forecast_mode << "\",\n"
@@ -817,7 +855,11 @@ int main( int argc, char ** argv ) try
              << ", \"pending_events\": " << engine.GetDemandTapePendingEvents()
              << ", \"pending_backlog_events\": " << engine.GetDemandTapePendingEvents()
              << ", \"rejected_events\": 0},\n"
+             << "  \"single_fifo_ignore_lanes\": " << (strict_so_cfg.single_fifo_ignore_lanes ? "true" : "false") << ",\n"
+             << "  \"physical_capacity_profile\": \"" << (strict_so_cfg.single_fifo_ignore_lanes ? "single_fifo_1d_gate" : "default_jam_capacity") << "\",\n"
              << "  \"forecast_runtime\": {\"build\": " << engine.GetForecastBuildCount()
+             << ", \"requested_mode\": \"" << JsonEscape( forecast_mode ) << "\""
+             << ", \"effective_mode\": \"" << (strict_so_cfg.single_fifo_ignore_lanes ? "disabled" : JsonEscape( forecast_mode )) << "\""
              << ", \"valid\": " << engine.GetForecastValidCount()
              << ", \"limited\": " << engine.GetForecastLimitedCount()
              << ", \"publish\": " << engine.GetForecastPublishCount()
@@ -864,6 +906,19 @@ int main( int argc, char ** argv ) try
              << "    \"field_update_time_us\": " << engine.GetOracleFieldUpdateTimeUs() << ",\n"
              << "    \"field_last_update_time_us\": " << engine.GetOracleFieldLastUpdateTimeUs() << "\n"
              << "  },\n"
+             << "  \"temporal_policy\": {\"format\": "
+             << (!IsOraclePolicy(policy) ? "null" : policy == BenchmarkPolicy::OracleSO ? "\"F2\"" : "\"R14\"")
+             << ", \"zones_built\": " << engine.GetRouterManager().GetTemporalPolicyBuildCount()
+             << ", \"generations_published\": " << engine.GetRouterManager().GetTemporalPublishedGenerations()
+             << ", \"active_generation\": " << engine.GetRouterManager().GetTemporalPolicyGenerationId()
+             << ", \"active_revision\": " << engine.GetRouterManager().GetAcceptedTemporalRevision()
+             << ", \"route_calls\": " << engine.GetRouterManager().GetTemporalRouteCalls()
+             << ", \"route_hits\": " << engine.GetRouterManager().GetTemporalRouteHits()
+             << ", \"route_fallbacks\": " << engine.GetRouterManager().GetTemporalRouteFallbacks()
+             << ", \"f2_zones_built\": " << engine.GetRouterManager().GetTemporalF2ZonesBuilt()
+             << ", \"f2_route_hits\": " << engine.GetRouterManager().GetTemporalF2RouteHits()
+             << ", \"f2_steps_in_hits\": " << engine.GetRouterManager().GetTemporalF2Steps()
+             << ", \"active_f2_shared_bytes\": " << engine.GetRouterManager().GetTemporalF2SharedBytes() << "},\n"
              << "  \"deadlock\": {\n"
              << "    \"enabled\": " << ( engine.GetDeadlockMitigationEnabled() ? "true" : "false" ) << ",\n"
              << "    \"mode\": " << static_cast< uint32_t >( engine.GetDeadlockMitigationMode() ) << ",\n"

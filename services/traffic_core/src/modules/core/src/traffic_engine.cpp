@@ -1,5 +1,6 @@
 #include "core/traffic_engine.hpp"
 #include "core/strict_cap_detector.hpp"
+#include "common/hyperbolic_cost.hpp"
 #include "common/net/inproc_transport.hpp"
 #include "data_provider/scenario_generator.hpp"
 
@@ -60,9 +61,7 @@ struct OnlineDualController {
     if (!m || !*m) { mode = 0; return; }
     std::string ms(m);
     if (ms == "ue") mode = 1;
-    else if (ms == "pigou") mode = 2;
-    else if (ms == "jalota") mode = 3;
-    else if (ms == "jalota_v2_bp_pd") mode = 4;
+    else if (ms == "so" || ms == "davidson_so") mode = 2;
     else { mode = 0; return; }
     if (const char* g = std::getenv("TRAFFIC_DUAL_GAMMA")) gamma = std::strtod(g, nullptr);
     if (const char* r = std::getenv("TRAFFIC_DUAL_RHO")) rho = std::strtod(r, nullptr);
@@ -134,39 +133,21 @@ struct OnlineDualController {
         double t_free = t_free_vec[e];
         double cap = (e < gate_caps.size()) ? std::max(1.0, static_cast<double>(gate_caps[e])) : 1.0;
         double occ = (e < live_counts.size()) ? static_cast<double>(live_counts[e]) : 0.0;
-        if (mode == 1) {
-          double ratio = occ / cap;
-          weights[e] = t_free * (1.0 + 0.15 * ratio * ratio * ratio * ratio);
-        } else if (mode == 2) {
-          double excess = std::max(0.0, occ - rho * cap);
-          weights[e] = t_free + gamma * excess;
-        } else if (mode == 3) {
-          tau[e] = std::max(0.0, tau[e] + gamma * (occ - rho * cap));
-          weights[e] = t_free + tau[e];
-        } else if (mode == 4) {
-          static const double free_slot_k = []() {
-            const char* env = std::getenv("TRAFFIC_DUAL_FREE_SLOT_K");
-            return env ? std::strtod(env, nullptr) : 2.0;
-          }();
-          static const double beta_pd = []() {
-            const char* env = std::getenv("TRAFFIC_DUAL_BETA_PD");
-            return env ? std::strtod(env, nullptr) : 2.0;
-          }();
-          const uint32_t lanes_e = (ctx.lane_credit != nullptr && ctx.edge_attributes != nullptr)
-              ? std::max<uint32_t>(1u, ctx.edge_attributes[e].lanes) : 1u;
-          const double eff_rho = (ctx.lane_credit != nullptr && lanes_e == 1u) ? std::min(rho, 0.65) : rho;
-          const double thresh = (cap <= 4.0) ? std::min(eff_rho * cap, std::max(0.0, cap - free_slot_k)) : (eff_rho * cap);
-          const double dt = 1.0;
-          const double safe_cap = std::max(1.0, cap);
-          const double rel_excess = (occ - thresh) / safe_cap;
-          const double d_rel_occ = (occ >= thresh) ? ((occ - prev_occ[e]) / safe_cap) : 0.0;
-          const double lane_scale = (ctx.lane_credit != nullptr) ? (1.0 / static_cast<double>(lanes_e)) : 1.0;
-          if (occ <= thresh) {
-            tau[e] *= std::max(0.0, 1.0 - 0.02 * dt);
+        if (ctx.edge_attributes == nullptr) {
+          weights[e] = t_free;
+        } else {
+          const auto& a = ctx.edge_attributes[e];
+          const float j_val = traffic::physics::DavidsonJByClass(a.highway_class);
+          if (mode == 1) {
+            weights[e] = static_cast<double>(traffic::physics::ComputeHyperbolicTravelTime(
+                static_cast<float>(occ), static_cast<float>(t_free),
+                a.visual_capacity, a.jam_capacity, j_val));
+          } else if (mode == 2) {
+            const auto cost = traffic::physics::ComputeHyperbolicEdgeCost(
+                static_cast<float>(occ), static_cast<float>(t_free),
+                a.visual_capacity, a.jam_capacity, j_val);
+            weights[e] = static_cast<double>(cost.cost_so_sec);
           }
-          tau[e] = std::max(0.0, tau[e] + lane_scale * (gamma * rel_excess * 10.0 * dt + beta_pd * d_rel_occ * 10.0));
-          prev_occ[e] = occ;
-          weights[e] = t_free + tau[e];
         }
       }
       if (mode == 4 && ctx.graph_view) {
@@ -1129,9 +1110,7 @@ void TrafficEngine::ServiceOracleFieldMaintenance(float old_sim_time,
   if (!router_manager_.IsUsingOracle()) return;
   static const bool disable_oracle_refresh = []() {
     const char* v = std::getenv("TRAFFIC_DISABLE_ORACLE_REFRESH");
-    if (v && *v) return std::string(v) == "1";
-    const char* uc = std::getenv("TRAFFIC_USE_CCH");
-    return uc && std::atoi(uc) != 0;
+    return v && std::string(v) == "1";
   }();
   if (disable_oracle_refresh) return;
   static const uint32_t oracle_refresh_sec = []() {
@@ -2126,7 +2105,13 @@ void TrafficEngine::AdmitWaitingAgents() {
     const char* env = std::getenv("TRAFFIC_SPAWN_CONG_ROUTE");
     return env ? std::atoi(env) : 0;
   }();
-  if (strict_so_config_.strict_priority_round_v2 && (mfd_cap_v2 > 0 || spawn_cong_v2 > 0)) {
+  static const uint32_t mfd_pi_target_v2 = []() {
+    const char* env = std::getenv("TRAFFIC_MFD_PI_TARGET");
+    if (!env) return 0U;
+    long v = std::strtol(env, nullptr, 10);
+    return v > 0 ? static_cast<uint32_t>(v) : 0U;
+  }();
+  if (strict_so_config_.strict_priority_round_v2 && (mfd_cap_v2 > 0 || spawn_cong_v2 > 0 || mfd_pi_target_v2 > 0)) {
     return;
   }
   const auto ctx = MakePhysicsContext(static_cast<uint32_t>(current_sim_time_));
@@ -2208,7 +2193,7 @@ void TrafficEngine::AdmitWaitingAgents() {
   } else {
     std::sort(admission_queue_.begin(), admission_queue_.end());
   }
-  const uint32_t active_now = ctx.active_agents ? static_cast<uint32_t>(ctx.active_agents->size()) : 0U;
+  const uint32_t active_now = static_cast<uint32_t>(active_agents_.size());
   const uint32_t mfd_admit_budget = ComputeMfdAdmitBudget(
       active_now, 1.0, static_cast<uint32_t>(admission_queue_.size()));
   uint32_t admitted_this_tick = 0;
@@ -3664,17 +3649,41 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
               }
             }
             if (!best_path.empty()) {
-              std::vector<traffic::EdgeID> new_route;
-              new_route.reserve(1 + best_path.size());
-              new_route.push_back(cur_e);
-              new_route.insert(new_route.end(), best_path.begin(), best_path.end());
-              std::vector<uint32_t> dummy_etas(new_route.size(), 0);
-              route_arena_.UpdateRoute(id, new_route, dummy_etas);
-              draft_pool.route_progress_idx[id] = 0;
-              last_detour_sec[id] = draft_ctx.current_time_sec;
-              ++g_enroute_detour;
-              ++detoured_this_tick;
-              s1_modified = true;
+              static const double min_gain_pct = []() {
+                const char* env = std::getenv("TRAFFIC_ENROUTE_MIN_GAIN_PCT");
+                return env ? std::strtod(env, nullptr) : 0.0;
+              }();
+              bool accept_detour = true;
+              if (min_gain_pct > 0.0) {
+                double cur_remaining_cost = 0.0;
+                const bool use_dual_w = (g_online_dual.mode > 0 && g_online_dual.weights.size() >= n_edges);
+                for (uint32_t ri = prog + 1; ri < route.size(); ++ri) {
+                  const uint32_t re = route[ri];
+                  if (use_dual_w && re < n_edges) {
+                    cur_remaining_cost += g_online_dual.weights[re];
+                  } else if (re < n_edges && draft_ctx.edge_attributes != nullptr) {
+                    cur_remaining_cost += static_cast<double>(draft_ctx.edge_attributes[re].t_free_base);
+                  }
+                }
+                if (best_cost > (1.0 - min_gain_pct) * cur_remaining_cost) {
+                  accept_detour = false;
+                }
+              }
+              if (accept_detour) {
+                std::vector<traffic::EdgeID> new_route;
+                new_route.reserve(1 + best_path.size());
+                new_route.push_back(cur_e);
+                new_route.insert(new_route.end(), best_path.begin(), best_path.end());
+                std::vector<uint32_t> dummy_etas(new_route.size(), 0);
+                route_arena_.UpdateRoute(id, new_route, dummy_etas);
+                draft_pool.route_progress_idx[id] = 0;
+                last_detour_sec[id] = draft_ctx.current_time_sec;
+                ++g_enroute_detour;
+                ++detoured_this_tick;
+                s1_modified = true;
+              } else {
+                last_detour_sec[id] = draft_ctx.current_time_sec - 45.0;
+              }
             } else {
               last_detour_sec[id] = draft_ctx.current_time_sec - 45.0;
             }
