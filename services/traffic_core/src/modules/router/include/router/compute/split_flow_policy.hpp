@@ -24,6 +24,8 @@ namespace traffic::router::compute {
 struct StrictSoConfig {
     // false (дефолт) => модуль полностью пассивен, поведение прежнее.
     bool enabled = false;
+    bool single_fifo_ignore_lanes = false;
+    bool strict_priority_round_v2 = false;
 
     enum class BufferMode : std::uint8_t { kFree = 0, kPenalty = 1, kCap = 2 };
 

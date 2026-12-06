@@ -76,6 +76,7 @@ endif()
 option(TRAFFIC_BUILD_TESTS "Build unit and functional tests" ON)
 
 if(TRAFFIC_BUILD_TESTS)
+    enable_testing()
     add_executable(test_functional tests/test_functional.cpp)
     target_include_directories(test_functional PRIVATE 
         src/modules/router/include 
@@ -93,6 +94,83 @@ if(TRAFFIC_BUILD_TESTS)
         concurrentqueue
         ZMQ::ZMQ
     )
+
+    add_executable(test_cap tests/test_cap.cpp)
+    target_include_directories(test_cap PRIVATE
+        src/modules/router/include
+        src/common
+        src
+    )
+    target_link_libraries(test_cap PRIVATE traffic_router)
+    add_test(NAME directed_cap_policy COMMAND test_cap)
+    set_tests_properties(directed_cap_policy PROPERTIES TIMEOUT 15)
+
+    add_executable(test_cap_runtime tests/test_cap_runtime.cpp)
+    target_include_directories(test_cap_runtime PRIVATE
+        src/modules/core/include
+        src/modules/data_provider/include
+        src/modules/router/include
+        src/common
+        src
+    )
+    target_link_libraries(test_cap_runtime PRIVATE traffic_data_provider traffic_router)
+    add_test(NAME directed_cap_runtime COMMAND test_cap_runtime)
+    set_tests_properties(directed_cap_runtime PROPERTIES TIMEOUT 15)
+
+    add_executable(test_strict_fifo tests/test_strict_fifo.cpp)
+    target_include_directories(test_strict_fifo PRIVATE src)
+    target_link_libraries(test_strict_fifo PRIVATE traffic_core_core)
+
+    add_executable(test_strict_micro_oracle tests/test_strict_micro_oracle.cpp)
+    target_compile_options(test_strict_micro_oracle PRIVATE -O0)
+    add_test(NAME strict_micro_oracle COMMAND test_strict_micro_oracle)
+    set_tests_properties(strict_micro_oracle PROPERTIES TIMEOUT 15)
+
+    add_executable(test_strict_production_replay tests/test_strict_production_replay.cpp)
+    target_include_directories(test_strict_production_replay PRIVATE src)
+    target_link_libraries(test_strict_production_replay PRIVATE traffic_core_core)
+    add_test(NAME strict_production_replay COMMAND test_strict_production_replay)
+    set_tests_properties(strict_production_replay PROPERTIES TIMEOUT 15)
+
+    add_executable(test_exact_so_production_oracle tests/test_exact_so_production_oracle.cpp)
+    target_include_directories(test_exact_so_production_oracle PRIVATE src)
+    target_link_libraries(test_exact_so_production_oracle PRIVATE traffic_core_core)
+    add_test(NAME exact_so_production_oracle COMMAND test_exact_so_production_oracle)
+    set_tests_properties(exact_so_production_oracle PROPERTIES TIMEOUT 30)
+
+    add_executable(test_strict_priority_merge tests/test_strict_priority_merge.cpp)
+    target_include_directories(test_strict_priority_merge PRIVATE src)
+    target_link_libraries(test_strict_priority_merge PRIVATE traffic_core_core)
+    add_test(NAME strict_priority_merge COMMAND test_strict_priority_merge)
+    set_tests_properties(strict_priority_merge PROPERTIES TIMEOUT 15)
+
+    add_executable(test_single_fifo_kinematics tests/test_single_fifo_kinematics.cpp)
+    target_include_directories(test_single_fifo_kinematics PRIVATE src)
+    target_link_libraries(test_single_fifo_kinematics PRIVATE traffic_core_core)
+    add_test(NAME single_fifo_kinematics COMMAND test_single_fifo_kinematics)
+    set_tests_properties(single_fifo_kinematics PROPERTIES TIMEOUT 15)
+
+    add_executable(test_single_fifo_coffman tests/test_single_fifo_coffman.cpp)
+    target_include_directories(test_single_fifo_coffman PRIVATE src)
+    target_link_libraries(test_single_fifo_coffman PRIVATE traffic_core_core)
+    add_test(NAME single_fifo_coffman COMMAND test_single_fifo_coffman)
+    set_tests_properties(single_fifo_coffman PROPERTIES TIMEOUT 15)
+
+    add_executable(test_single_fifo_cap_release_return tests/test_single_fifo_cap_release_return.cpp)
+    target_include_directories(test_single_fifo_cap_release_return PRIVATE src)
+    target_link_libraries(test_single_fifo_cap_release_return PRIVATE traffic_core_core)
+    add_test(NAME single_fifo_cap_release_return COMMAND test_single_fifo_cap_release_return)
+    set_tests_properties(single_fifo_cap_release_return PROPERTIES TIMEOUT 15)
+
+    add_executable(test_exact_tiny_cap_oracle tests/test_exact_tiny_cap_oracle.cpp)
+    add_test(NAME exact_tiny_cap_oracle COMMAND test_exact_tiny_cap_oracle)
+    set_tests_properties(exact_tiny_cap_oracle PROPERTIES TIMEOUT 15)
+
+    add_executable(test_hyperbolic_tau_contract tests/test_hyperbolic_tau_contract.cpp)
+    target_include_directories(test_hyperbolic_tau_contract PRIVATE src)
+    target_link_libraries(test_hyperbolic_tau_contract PRIVATE traffic_core_core)
+    add_test(NAME hyperbolic_tau_contract COMMAND test_hyperbolic_tau_contract)
+    set_tests_properties(hyperbolic_tau_contract PROPERTIES TIMEOUT 15)
 
     add_executable(throughput_benchmark tests/throughput_benchmark.cpp)
     target_include_directories(throughput_benchmark PRIVATE 
@@ -127,6 +205,10 @@ if(TRAFFIC_BUILD_TESTS)
         concurrentqueue
         ZMQ::ZMQ
     )
+
+    add_executable(test_kazan_f2 tests/test_kazan_f2.cpp)
+    target_include_directories(test_kazan_f2 PRIVATE src src/modules/router/include)
+    target_link_libraries(test_kazan_f2 PRIVATE traffic_router quill::quill)
 
     add_executable(router_algorithms_comparison tests/router_algorithms_comparison.cpp)
     target_include_directories(router_algorithms_comparison PRIVATE 

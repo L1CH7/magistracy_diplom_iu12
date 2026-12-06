@@ -5,12 +5,16 @@
 #include <fstream>
 #include <memory>
 #include <random>
+#include <span>
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <limits>
+#include <sstream>
 
 #include "common/geometry_store.hpp"
 #include "common/net/messages.hpp"
+#include "data_provider/agent_pool.hpp"
 #include "data_provider/agent_pool.hpp"
 #include "data_provider/population_manager.hpp"
 
@@ -42,23 +46,33 @@ public:
 
   bool deadlock_mitigation_enabled_{true};
   uint8_t deadlock_mitigation_mode_{0};
+  bool strict_cap_enabled_{false};
   float time_to_teleport_sec_{130.0f};
   float min_virtual_speed_mps_{1.3f};
   float meso_jam_threshold_pct_{0.70f};
+  // Strict CAP requires an explicitly configured finite physical hold resource.
+  uint32_t cap_hold_capacity_{0};
+  uint32_t cap_hold_edge_{std::numeric_limits<uint32_t>::max()};
 
   bool GetDeadlockMitigationEnabled() const noexcept { return deadlock_mitigation_enabled_; }
   uint8_t GetDeadlockMitigationMode() const noexcept { return deadlock_mitigation_mode_; }
+  bool GetStrictCapEnabled() const noexcept { return strict_cap_enabled_; }
+  uint32_t GetCapHoldCapacity() const noexcept { return cap_hold_capacity_; }
+  uint32_t GetCapHoldEdge() const noexcept { return cap_hold_edge_; }
   float GetTimeToTeleportSec() const noexcept { return time_to_teleport_sec_; }
   float GetMinVirtualSpeedMps() const noexcept { return min_virtual_speed_mps_; }
   float GetMesoJamThresholdPct() const noexcept { return meso_jam_threshold_pct_; }
 
   bool LoadConfig(const std::string &config_path,
                   const common::GeometryStore *geom_store, uint32_t num_edges) {
+    strict_cap_enabled_ = false;
+    cap_hold_edge_ = std::numeric_limits<uint32_t>::max();
+    cap_hold_capacity_ = 0;
     if (!geom_store || num_edges == 0)
       return false;
 
     std::ifstream file(config_path);
-    if (!file.is_open()) {
+    if (!file.is_open() && config_path.empty()) {
       file.open("configs/simulation/scenario.yaml");
       if (!file.is_open()) {
         file.open("../configs/simulation/scenario.yaml");
@@ -101,8 +115,21 @@ public:
         sscanf(line.c_str(), "%*[^:]: %f", &min_virtual_speed_mps_);
       } else if (line.find("meso_jam_threshold_pct:") != std::string::npos) {
         sscanf(line.c_str(), "%*[^:]: %f", &meso_jam_threshold_pct_);
-      } else if (line.find("mode:") != std::string::npos && line.find("sumo_virtual_buffer") != std::string::npos) {
+      } else if (line.find("cap_hold_capacity:") != std::string::npos) {
+        unsigned value = 0;
+        if (sscanf(line.c_str(), "%*[^:]: %u", &value) == 1) {
+          cap_hold_capacity_ = value;
+        }
+      } else if (line.find("cap_hold_edge:") != std::string::npos) {
+        unsigned value = 0;
+        if (sscanf(line.c_str(), "%*[^:]: %u", &value) == 1) {
+          cap_hold_edge_ = value;
+        }
+      } else if (line.find("mode:") != std::string::npos &&
+                 (line.find("sumo_virtual_buffer") != std::string::npos ||
+                  line.find("strict_cap") != std::string::npos)) {
         deadlock_mitigation_mode_ = 0;
+        strict_cap_enabled_ = line.find("strict_cap") != std::string::npos;
       } else if (line.find("hour:") != std::string::npos && line.find("ratio:") != std::string::npos) {
         float h = 0.0f, r = 1.0f;
         auto h_pos = line.find("hour:");
@@ -245,6 +272,36 @@ public:
     return r1 + (r2 - r1) * factor;
   }
 
+  [[nodiscard]] bool HasValidStrictCapHold(
+      uint32_t num_edges, const traffic::GraphView *graph,
+      const traffic::ExtendedAttributes *attributes,
+      bool single_fifo_ignore_lanes = false,
+      std::span<const uint32_t> edge_gate_capacities = {}) const noexcept {
+    if (!strict_cap_enabled_ || cap_hold_capacity_ == 0 ||
+        cap_hold_edge_ == std::numeric_limits<uint32_t>::max() ||
+        cap_hold_edge_ >= num_edges || !graph || !attributes) {
+      return false;
+    }
+    if (single_fifo_ignore_lanes && edge_gate_capacities.size() != num_edges) {
+      return false;
+    }
+    const uint32_t hold_limit = single_fifo_ignore_lanes
+        ? edge_gate_capacities[cap_hold_edge_]
+        : attributes[cap_hold_edge_].jam_capacity;
+    if (cap_hold_capacity_ > hold_limit) {
+      return false;
+    }
+    bool has_incoming = false;
+    bool has_outgoing = graph->row_ptr[cap_hold_edge_] <
+                        graph->row_ptr[cap_hold_edge_ + 1];
+    for (uint32_t source = 0; source < num_edges; ++source) {
+      for (auto edge : graph->get_edges(source)) {
+        if (edge.to == cap_hold_edge_) has_incoming = true;
+      }
+    }
+    return has_incoming && has_outgoing;
+  }
+
   IPopulationManager *GetPopulationManager() { return pop_mgr_.get(); }
 
   std::pair<traffic::EdgeID, traffic::EdgeID>
@@ -306,11 +363,11 @@ public:
       AgentPool &pool, uint32_t count, uint32_t max_edges, uint16_t default_asf,
       std::vector<traffic::common::net::RouteRequest> &initial_requests,
       HubScenarioManager *hub_mgr = nullptr, uint32_t sim_time_sec = 0,
-      const std::vector<double> &wp_probs = {0.90, 0.05, 0.03, 0.02}) {
+      const std::vector<double> &wp_probs = {0.90, 0.05, 0.03, 0.02}, uint32_t seed = 0xC0FFEEu) {
     pool.Allocate(count);
     initial_requests.reserve(count);
 
-    static std::mt19937 gen{std::random_device{}()};
+    std::mt19937 gen(seed);
     std::discrete_distribution<int> wp_dist(wp_probs.begin(), wp_probs.end());
 
     uint32_t active_count = count;

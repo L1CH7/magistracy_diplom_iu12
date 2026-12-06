@@ -65,27 +65,48 @@ struct StrictFifoGeometry {
   [[nodiscard]] bool Build(const AgentPool &pool, std::size_t edge_count,
                            const ExtendedAttributes *edge_attrs = nullptr) {
     edge_attrs_ = edge_attrs;
-    head.assign(edge_count, kNone);
-    tail.assign(edge_count, kNone);
-    next.assign(pool.Size(), kNone);
-    touched_edges_.clear();
-    std::vector<uint32_t> owners;
-    for (uint32_t id = 0; id < pool.Size(); ++id) {
-      if (pool.IsPhysicalDriving(id) || pool.status[id] == AgentStatus::CAP_HOLD)
-        owners.push_back(id);
+    if (head.size() != edge_count) {
+      head.assign(edge_count, kNone);
+      tail.assign(edge_count, kNone);
+      touched_edges_.clear();
+    } else {
+      for (uint32_t e : touched_edges_) {
+        head[e] = kNone;
+        tail[e] = kNone;
+      }
+      touched_edges_.clear();
     }
-    std::sort(owners.begin(), owners.end(), [&](uint32_t a, uint32_t b) {
-      if (pool.current_edge[a] != pool.current_edge[b])
-        return pool.current_edge[a] < pool.current_edge[b];
-      return pool.pos_meters[a] > pool.pos_meters[b];
-    });
-    for (uint32_t id : owners) {
+    if (next.size() < pool.Size()) {
+      next.resize(pool.Size(), kNone);
+    }
+    for (uint32_t id = 0; id < pool.Size(); ++id) {
+      if (!pool.IsPhysicalDriving(id) && pool.status[id] != AgentStatus::CAP_HOLD)
+        continue;
       const auto edge = pool.current_edge[id];
-      const auto leader = tail[edge];
-      if (leader != kNone &&
-          static_cast<double>(pool.pos_meters[leader]) - pool.pos_meters[id] < EdgeGap(edge))
+      const float pos = pool.pos_meters[id];
+      const float gap = EdgeGap(edge);
+      uint32_t prev = kNone;
+      uint32_t cur = head[edge];
+      while (cur != kNone && pool.pos_meters[cur] >= pos) {
+        prev = cur;
+        cur = next[cur];
+      }
+      if (prev != kNone && static_cast<double>(pool.pos_meters[prev]) - pos < gap)
         return false;
-      Append(edge, id);
+      if (cur != kNone && static_cast<double>(pos) - pool.pos_meters[cur] < gap)
+        return false;
+      next[id] = cur;
+      if (prev == kNone) {
+        head[edge] = id;
+        if (cur == kNone) {
+          touched_edges_.push_back(edge);
+        }
+      } else {
+        next[prev] = id;
+      }
+      if (cur == kNone) {
+        tail[edge] = id;
+      }
     }
     return true;
   }

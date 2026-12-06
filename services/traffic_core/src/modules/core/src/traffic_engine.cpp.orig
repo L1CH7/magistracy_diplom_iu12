@@ -1,0 +1,3958 @@
+#include "core/traffic_engine.hpp"
+#include "core/strict_cap_detector.hpp"
+#include "common/net/inproc_transport.hpp"
+#include "data_provider/scenario_generator.hpp"
+
+#include "core/telemetry_worker.hpp"
+#include <algorithm>
+#include <unordered_set>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <expected>
+#include <iostream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+#include <unordered_map>
+#ifdef __linux__
+#include <pthread.h>
+#include <sched.h>
+#endif
+#include <queue>
+#include "/var/tmp/scratch/online-dual-pibt-mld/mld_simd_router.hpp"
+#include "/home/lich/dev/bmstu/diplom-iu12/magistracy-diplom-iu12/services/traffic_core/src/modules/router/include/router/compute/cch_elim_tree_router.hpp"
+#include <omp.h>
+
+namespace {
+struct OnlineDualController {
+  int mode = 0; // 0=off, 1=ue, 2=pigou, 3=jalota
+  double gamma = 2.0;
+  double rho = 0.75;
+  double dt = 20.0;
+  double last_update_t = -1e9;
+  std::vector<double> tau;
+  std::vector<double> prev_occ;
+  std::vector<double> t_free_vec;
+  std::vector<double> weights;
+  bool use_mld = false;
+  bool mld_built = false;
+  MLDIndex mld_idx;
+  bool use_cch = false;
+  bool cch_built = false;
+  traffic::router::CchElimTreeRouter cch_router;
+  std::vector<traffic::router::CchElimTreeRouter::QueryWorkspace> cch_wss;
+  std::vector<uint32_t> cch_offsets, cch_targets, cch_wt_cs;
+  uint64_t prof_ticks = 0;
+  uint64_t prof_pricing_ns = 0;
+  uint64_t prof_cust_ns = 0;
+  uint64_t prof_query_ns = 0;
+  uint64_t prof_step_ns = 0;
+
+  void InitFromEnv(uint32_t n_edges, const traffic::data_provider::PhysicsContext& ctx,
+                   std::span<const uint32_t> live_counts,
+                   const std::vector<uint32_t>& gate_caps) {
+    static const char* m = std::getenv("TRAFFIC_ONLINE_DUAL_MODE");
+    if (!m || !*m) { mode = 0; return; }
+    std::string ms(m);
+    if (ms == "ue") mode = 1;
+    else if (ms == "pigou") mode = 2;
+    else if (ms == "jalota") mode = 3;
+    else if (ms == "jalota_v2_bp_pd") mode = 4;
+    else { mode = 0; return; }
+    if (const char* g = std::getenv("TRAFFIC_DUAL_GAMMA")) gamma = std::strtod(g, nullptr);
+    if (const char* r = std::getenv("TRAFFIC_DUAL_RHO")) rho = std::strtod(r, nullptr);
+    if (const char* d = std::getenv("TRAFFIC_DUAL_DT")) dt = std::strtod(d, nullptr);
+    if (const char* um = std::getenv("TRAFFIC_USE_MLD")) use_mld = (std::atoi(um) != 0);
+    if (const char* uc = std::getenv("TRAFFIC_USE_CCH")) use_cch = (std::atoi(uc) != 0);
+    if (tau.size() != n_edges) {
+      tau.assign(n_edges, 0.0);
+      prev_occ.assign(n_edges, 0.0);
+      t_free_vec.assign(n_edges, 4.0);
+      if (ctx.graph_view && ctx.graph_view->static_weights) {
+        for (uint32_t u = 0; u < n_edges; ++u) {
+          for (uint32_t ei = ctx.graph_view->row_ptr[u]; ei < ctx.graph_view->row_ptr[u + 1]; ++ei) {
+            const uint32_t v = ctx.graph_view->col_ind[ei];
+            if (v < n_edges && ctx.graph_view->static_weights[ei] > 0) {
+              t_free_vec[v] = static_cast<double>(ctx.graph_view->static_weights[ei]) * 0.01;
+            }
+          }
+        }
+      }
+      weights = t_free_vec;
+    }
+    if (use_cch && !cch_built && ctx.graph_view) {
+      const char* dd = std::getenv("TRAFFIC_DATA_DIR");
+      RawGraph g_raw = dd ? LoadGraph(dd) : RawGraph{};
+      if (g_raw.n_seg == 0) {
+        g_raw.n_seg = n_edges;
+        g_raw.m_man = ctx.graph_view->row_ptr[n_edges];
+        g_raw.offsets.assign(ctx.graph_view->row_ptr, ctx.graph_view->row_ptr + n_edges + 1);
+        g_raw.targets.assign(ctx.graph_view->col_ind, ctx.graph_view->col_ind + g_raw.m_man);
+        g_raw.cx.assign(n_edges, 0.0f);
+        g_raw.cy.assign(n_edges, 0.0f);
+      }
+      cch_offsets = std::move(g_raw.offsets);
+      cch_targets = std::move(g_raw.targets);
+      cch_wt_cs.assign(cch_targets.size(), 400);
+      cch_router.Build(n_edges, cch_offsets, cch_targets, g_raw.cx, g_raw.cy);
+      int nt = std::max(1, omp_get_max_threads());
+      cch_wss.resize(nt);
+      for (int ti = 0; ti < nt; ++ti) cch_wss[ti].Init(n_edges);
+      cch_built = true;
+    }
+    if (use_mld && !mld_built && ctx.graph_view) {
+      const char* dd = std::getenv("TRAFFIC_DATA_DIR");
+      RawGraph g_raw = dd ? LoadGraph(dd) : RawGraph{};
+      if (g_raw.n_seg == 0) {
+        g_raw.n_seg = n_edges;
+        g_raw.m_man = ctx.graph_view->row_ptr[n_edges];
+        g_raw.offsets.assign(ctx.graph_view->row_ptr, ctx.graph_view->row_ptr + n_edges + 1);
+        g_raw.targets.assign(ctx.graph_view->col_ind, ctx.graph_view->col_ind + g_raw.m_man);
+        g_raw.w_kin.assign(g_raw.m_man, 400);
+        g_raw.cx.assign(n_edges, 0.0f);
+        g_raw.cy.assign(n_edges, 0.0f);
+      }
+      std::vector<uint32_t> Cs = (n_edges > 50000) ? std::vector<uint32_t>{512, 64, 8}
+                                                   : std::vector<uint32_t>{64, 8};
+      mld_idx = BuildMLD(g_raw, Cs);
+      mld_built = true;
+    }
+    if (ctx.current_time_sec - last_update_t >= dt - 1e-9) {
+      last_update_t = ctx.current_time_sec;
+      for (uint32_t e = 0; e < n_edges; ++e) {
+        double t_free = t_free_vec[e];
+        double cap = (e < gate_caps.size()) ? std::max(1.0, static_cast<double>(gate_caps[e])) : 1.0;
+        double occ = (e < live_counts.size()) ? static_cast<double>(live_counts[e]) : 0.0;
+        if (mode == 1) {
+          double ratio = occ / cap;
+          weights[e] = t_free * (1.0 + 0.15 * ratio * ratio * ratio * ratio);
+        } else if (mode == 2) {
+          double excess = std::max(0.0, occ - rho * cap);
+          weights[e] = t_free + gamma * excess;
+        } else if (mode == 3) {
+          tau[e] = std::max(0.0, tau[e] + gamma * (occ - rho * cap));
+          weights[e] = t_free + tau[e];
+        } else if (mode == 4) {
+          static const double free_slot_k = []() {
+            const char* env = std::getenv("TRAFFIC_DUAL_FREE_SLOT_K");
+            return env ? std::strtod(env, nullptr) : 2.0;
+          }();
+          static const double beta_pd = []() {
+            const char* env = std::getenv("TRAFFIC_DUAL_BETA_PD");
+            return env ? std::strtod(env, nullptr) : 2.0;
+          }();
+          const uint32_t lanes_e = (ctx.lane_credit != nullptr && ctx.edge_attributes != nullptr)
+              ? std::max<uint32_t>(1u, ctx.edge_attributes[e].lanes) : 1u;
+          const double eff_rho = (ctx.lane_credit != nullptr && lanes_e == 1u) ? std::min(rho, 0.65) : rho;
+          const double thresh = (cap <= 4.0) ? std::min(eff_rho * cap, std::max(0.0, cap - free_slot_k)) : (eff_rho * cap);
+          const double d_occ = (occ >= thresh) ? std::max(0.0, occ - prev_occ[e]) : 0.0;
+          const double lane_scale = (ctx.lane_credit != nullptr) ? (1.0 / static_cast<double>(lanes_e)) : 1.0;
+          tau[e] = std::max(0.0, tau[e] + lane_scale * (gamma * (occ - thresh) + beta_pd * d_occ));
+          prev_occ[e] = occ;
+          weights[e] = t_free + tau[e];
+        }
+      }
+      if (mode == 4 && ctx.graph_view) {
+        static const double alpha_bp = []() {
+          const char* env = std::getenv("TRAFFIC_DUAL_ALPHA_BP");
+          return env ? std::strtod(env, nullptr) : 0.25;
+        }();
+        if (alpha_bp > 0.0) {
+          for (uint32_t e = 0; e < n_edges; ++e) {
+            double max_down = 0.0;
+            for (uint32_t ei = ctx.graph_view->row_ptr[e]; ei < ctx.graph_view->row_ptr[e + 1]; ++ei) {
+              const uint32_t v = ctx.graph_view->col_ind[ei];
+              if (v < n_edges && tau[v] > max_down) max_down = tau[v];
+            }
+            weights[e] = t_free_vec[e] + tau[e] + alpha_bp * max_down;
+            static const bool waffle_iron = []() {
+              const char* env = std::getenv("TRAFFIC_WAFFLE_IRON");
+              return env && std::atoi(env) != 0;
+            }();
+            if (waffle_iron && e < gate_caps.size() && e < live_counts.size()) {
+              const uint32_t cap_e = gate_caps[e];
+              const uint32_t occ_e = live_counts[e];
+              if (occ_e + 1 >= cap_e) {
+                bool all_out_full = true;
+                for (uint32_t ei = ctx.graph_view->row_ptr[e]; ei < ctx.graph_view->row_ptr[e + 1]; ++ei) {
+                  const uint32_t v = ctx.graph_view->col_ind[ei];
+                  if (v < n_edges && v < gate_caps.size() && v < live_counts.size() && live_counts[v] < gate_caps[v]) {
+                    all_out_full = false;
+                    break;
+                  }
+                }
+                if (all_out_full) weights[e] += 10000.0;
+              }
+            }
+          }
+        }
+      }
+      if (use_cch && cch_built) {
+        auto tc0 = std::chrono::steady_clock::now();
+        for (uint32_t u = 0; u < n_edges; ++u) {
+          for (uint32_t ei = cch_offsets[u]; ei < cch_offsets[u + 1]; ++ei) {
+            uint32_t v = cch_targets[ei];
+            cch_wt_cs[ei] = static_cast<uint32_t>(std::max(1.0, std::min(1e7, weights[v] * 100.0)));
+          }
+        }
+        cch_router.Customize(cch_offsets, cch_targets, cch_wt_cs, omp_get_max_threads());
+        auto tc1 = std::chrono::steady_clock::now();
+        prof_cust_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(tc1 - tc0).count();
+      }
+      if (use_mld && mld_built) {
+        for (uint32_t u = 0; u < n_edges; ++u) {
+          uint32_t u_raw = mld_idx.inv_perm[u];
+          uint32_t w_cs = static_cast<uint32_t>(std::max(1.0, std::min(1e7, weights[u_raw] * 100.0)));
+          for (uint32_t ei = mld_idx.off[u]; ei < mld_idx.off[u + 1]; ++ei) {
+            uint32_t v_raw = mld_idx.inv_perm[mld_idx.tgt[ei]];
+            mld_idx.wt[ei] = static_cast<uint32_t>(std::max(1.0, std::min(1e7, weights[v_raw] * 100.0)));
+          }
+          for (uint32_t ei = mld_idx.roff[u]; ei < mld_idx.roff[u + 1]; ++ei) {
+            mld_idx.rwt[ei] = w_cs;
+          }
+        }
+        CustomizeAll(mld_idx, omp_get_max_threads());
+      }
+    }
+  }
+};
+OnlineDualController g_online_dual;
+
+std::vector<traffic::EdgeID> OnlineDualDijkstra(
+    uint32_t orig, uint32_t dest,
+    const traffic::GraphView* gv,
+    uint32_t n_edges,
+    uint32_t cap_hold_edge,
+    const std::vector<double>& weights) {
+  if (!gv || orig >= n_edges || dest >= n_edges) return {};
+  if (orig == dest) return {orig};
+  thread_local std::vector<double> dist;
+  thread_local std::vector<uint32_t> parent;
+  thread_local std::vector<uint32_t> stamp;
+  thread_local uint32_t cur_stamp = 0;
+  if (dist.size() < n_edges) {
+    dist.assign(n_edges, 1e18);
+    parent.assign(n_edges, UINT32_MAX);
+    stamp.assign(n_edges, 0);
+  }
+  ++cur_stamp;
+  if (cur_stamp == 0) {
+    std::fill(stamp.begin(), stamp.end(), 0);
+    cur_stamp = 1;
+  }
+  using P = std::pair<double, uint32_t>;
+  std::priority_queue<P, std::vector<P>, std::greater<P>> pq;
+  dist[orig] = 0.0;
+  parent[orig] = UINT32_MAX;
+  stamp[orig] = cur_stamp;
+  pq.push({0.0, orig});
+  bool found = false;
+  while (!pq.empty()) {
+    auto [d, u] = pq.top();
+    pq.pop();
+    if (d > dist[u]) continue;
+    if (u == dest) { found = true; break; }
+    uint32_t beg = gv->row_ptr[u];
+    uint32_t end = gv->row_ptr[u + 1];
+    for (uint32_t k = beg; k < end; ++k) {
+      uint32_t v = gv->col_ind[k];
+      if (v >= n_edges || v == cap_hold_edge) continue;
+      double nd = d + weights[v];
+      if (stamp[v] != cur_stamp || nd < dist[v]) {
+        dist[v] = nd;
+        parent[v] = u;
+        stamp[v] = cur_stamp;
+        pq.push({nd, v});
+      }
+    }
+  }
+  if (!found) return {};
+  std::vector<traffic::EdgeID> path;
+  for (uint32_t cur = dest; cur != UINT32_MAX; cur = parent[cur]) {
+    path.push_back(cur);
+    if (cur == orig) break;
+  }
+  std::reverse(path.begin(), path.end());
+  return path;
+}
+} // namespace
+
+namespace traffic::core {
+
+#if TRAFFIC_DISABLE_ROUTER_BPR
+constexpr bool ROUTER_TRAFFIC_ENABLED = false;
+#else
+constexpr bool ROUTER_TRAFFIC_ENABLED = true;
+#endif
+
+
+#if TRAFFIC_ENABLE_ROUTER_PROFILE
+constexpr bool ROUTER_PROFILE_ENABLED = true;
+#else
+constexpr bool ROUTER_PROFILE_ENABLED = false;
+#endif
+
+
+using traffic::common::net::RouteRequest;
+using traffic::common::net::RouteResponse;
+
+TrafficEngine::TrafficEngine()
+    : is_initialized_(false), keep_running_(true), num_agents_(0),
+      last_respawn_idx_(0), current_sim_time_(0.0f), last_mpr_tick_sim_sec_(0),
+      routes_computed_(0), target_accel_(1000.0f),
+      router_pool_(TRAFFIC_ROUTER_THREADS, true),
+      kin_system_(agent_pool_, route_arena_) {
+  mpr_requests_buffer_.reserve(4096);
+  last_telemetry_time_ = std::chrono::steady_clock::now();
+}
+
+TrafficEngine::TrafficEngine(const std::vector<int> &router_cores)
+    : is_initialized_(false), keep_running_(true), num_agents_(0),
+      last_respawn_idx_(0), current_sim_time_(0.0f), last_mpr_tick_sim_sec_(0),
+      routes_computed_(0), router_pool_(router_cores),
+      kin_system_(agent_pool_, route_arena_) {
+  mpr_requests_buffer_.reserve(4096);
+}
+
+TrafficEngine::~TrafficEngine() { Stop(); }
+
+std::expected<void, std::string>
+TrafficEngine::Init(const std::string &data_path,
+                    const std::filesystem::path &scenario_path) {
+  if (strict_so_config_.single_fifo_ignore_lanes) {
+    if (!strict_so_config_.enabled ||
+        strict_so_config_.buffer_mode != router::compute::StrictSoConfig::BufferMode::kCap) {
+      return std::unexpected("Режим single_fifo_ignore_lanes требует strict_so=true и strict_so_buffer=cap");
+    }
+    if (scenario_path.empty()) {
+      return std::unexpected("Режим single_fifo_ignore_lanes требует явный scenario_path");
+    }
+  }
+
+  auto graph_status = router_manager_.LoadGraphs(data_path);
+  if (!graph_status) {
+    return std::unexpected(graph_status.error());
+  }
+
+  if (strict_so_config_.enabled &&
+      strict_so_config_.buffer_mode ==
+          router::compute::StrictSoConfig::BufferMode::kCap) {
+    // Строгий CAP включается только после загрузки явного сценария с hold-ресурсом.
+    // До LoadConfig проверка невозможна; блокировка выполняется ниже после парсинга.
+  }
+
+  auto mpr_transport = std::make_unique<common::net::InProcTransport>();
+  auto router_transport = std::make_unique<common::net::InProcTransport>();
+
+  // Link transports for zero-copy in-process communication
+  mpr_transport->SetRemote(router_transport.get());
+  router_transport->SetRemote(mpr_transport.get());
+
+  mpr_ep_ =
+      std::make_unique<common::net::TypedEndpoint<RouteRequest, RouteResponse>>(
+          std::move(mpr_transport));
+  router_ep_ =
+      std::make_unique<common::net::TypedEndpoint<RouteResponse, RouteRequest>>(
+          std::move(router_transport));
+
+  mpr_engine_ = std::make_unique<decision_engine::MprEngine>();
+
+  // Pre-build per-edge occupancy and lengths for PhysicsContext (avoids
+  // geometry_store lookup per tick)
+  size_t n_edges = static_cast<size_t>(router_manager_.num_edges());
+  live_edge_volumes_.assign(n_edges, 0);
+  max_live_volumes_.assign(n_edges, 0);
+  router_manager_.SetLiveVolumes(live_edge_volumes_.data(), asf_);
+  edge_lengths_cache_.resize(n_edges);
+  queue_edge_volumes_ = std::make_unique<std::atomic<uint32_t>[]>(n_edges);
+  for (size_t i = 0; i < n_edges; ++i) {
+    edge_lengths_cache_[i] =
+        router_manager_.get_edge_length(static_cast<traffic::EdgeID>(i));
+    queue_edge_volumes_[i].store(0, std::memory_order_relaxed);
+  }
+
+  if (router_manager_.get_geometry_store()) {
+    std::string sc_path = scenario_path.empty()
+        ? data_path + "/../configs/simulation/scenario.yaml"
+        : scenario_path.string();
+    if (!std::filesystem::exists(sc_path) && scenario_path.empty()) {
+      sc_path = "/home/lich/dev/bmstu/diplom-iu12/magistracy-diplom-iu12/configs/simulation/scenario.yaml";
+    }
+    bool loaded = hub_scenario_mgr_.LoadConfig(
+        sc_path,
+        router_manager_.get_geometry_store(),
+        static_cast<uint32_t>(router_manager_.num_edges()));
+    if (!loaded) {
+      std::cerr << " [TrafficEngine] ВНИМАНИЕ: Сценарий " << sc_path << " НЕ загрузился!" << std::endl;
+      if (!scenario_path.empty()) {
+        return std::unexpected("Не удалось загрузить явно указанный сценарий: " + sc_path);
+      }
+    } else {
+      std::cout << " [TrafficEngine] Сценарий " << sc_path << " успешно загружен (суточный профиль активен)." << std::endl;
+    }
+  }
+
+  const auto *edge_attrs_ptr = router_manager_.get_edge_attributes_ptr();
+  data_provider::StrictFifoGeometry::SetLaneEdgeAttrs(edge_attrs_ptr);
+  static const bool lane_physics_enabled = []() {
+    const char* env = std::getenv("TRAFFIC_LANE_PHYSICS");
+    return env && std::atoi(env) != 0;
+  }();
+  edge_gate_capacities_.resize(n_edges);
+  for (size_t e = 0; e < n_edges; ++e) {
+    if (lane_physics_enabled && e != hub_scenario_mgr_.GetCapHoldEdge()) {
+      edge_gate_capacities_[e] = (edge_attrs_ptr != nullptr)
+                                     ? std::max<uint32_t>(1u, edge_attrs_ptr[e].jam_capacity)
+                                     : data_provider::ComputeSingleFifoGateCapacity(edge_lengths_cache_[e]);
+    } else if (strict_so_config_.single_fifo_ignore_lanes) {
+      const float len = edge_lengths_cache_[e];
+      if (!std::isfinite(len) || len < 0.1f ||
+          std::floor(static_cast<double>(len) / static_cast<double>(TRAFFIC_CAR_LENGTH_M)) >
+              static_cast<double>(std::numeric_limits<uint32_t>::max() - 1u)) {
+        return std::unexpected("Недопустимая длина ребра для single_fifo_ignore_lanes");
+      }
+      edge_gate_capacities_[e] = data_provider::ComputeSingleFifoGateCapacity(len);
+    } else {
+      edge_gate_capacities_[e] = std::max<uint32_t>(1, edge_attrs_ptr[e].jam_capacity);
+    }
+  }
+
+  if (strict_so_config_.enabled &&
+      strict_so_config_.buffer_mode ==
+          router::compute::StrictSoConfig::BufferMode::kCap) {
+    if (!hub_scenario_mgr_.GetStrictCapEnabled())
+      return std::unexpected("Режим strict_so_buffer=cap требует scenario mode: strict_cap");
+    if (!StrictCapDetector::SupportsSingleLane(edge_attrs_ptr,
+            &router_manager_.get_view(), n_edges, edge_lengths_cache_.data(),
+            strict_so_config_.single_fifo_ignore_lanes))
+      return std::unexpected("Строгий CAP требует однополосный граф с допустимой геометрией и CSR");
+    if (!hub_scenario_mgr_.HasValidStrictCapHold(
+            static_cast<uint32_t>(router_manager_.num_edges()),
+            &router_manager_.get_view(),
+            router_manager_.get_edge_attributes_ptr(),
+            strict_so_config_.single_fifo_ignore_lanes,
+            std::span<const uint32_t>(edge_gate_capacities_)))
+      return std::unexpected("Строгий CAP требует связанное ребро ожидания и положительную вместимость");
+    strict_cap_hold_capacity_ = hub_scenario_mgr_.GetCapHoldCapacity();
+    strict_cap_hold_edge_ = hub_scenario_mgr_.GetCapHoldEdge();
+    strict_cap_hold_occupancy_ = 0;
+    std::cout << " [TrafficEngine] Strict CAP hold resource: scenario="
+              << std::filesystem::absolute(scenario_path.empty()
+                     ? std::filesystem::path(data_path) / "../configs/simulation/scenario.yaml"
+                     : scenario_path).lexically_normal().string()
+              << " cap_hold_edge=" << strict_cap_hold_edge_
+              << " cap_hold_capacity=" << strict_cap_hold_capacity_ << std::endl;
+  }
+
+  is_initialized_ = true;
+  StartRouterWorker();
+  return {};
+}
+
+void TrafficEngine::ResetState() {
+  active_agents_.clear();
+  active_agent_pos_.clear();
+  // Закрываем приём перед отменой: обратные вызовы ещё обращаются к пакету
+  // диспетчера, поэтому сначала разрешаем все принятые задачи, затем очищаем транспорт.
+  const bool was_running = [&] {
+    std::lock_guard<std::mutex> enqueue_lock(router_enqueue_mutex_);
+    return keep_running_.exchange(false, std::memory_order_acq_rel);
+  }();
+  router_pool_.ClearTasks();
+  router_pool_.SetPaused(false);
+  if (router_worker_.joinable()) router_worker_.join();
+  router_pool_.WaitForAll();
+
+  // Allocate при новом выпуске обнуляет эпохи. Сохраняем верхнюю границу
+  // предыдущих запросов, чтобы повторное использование ID не приняло старый ответ.
+  for (const auto epoch : agent_pool_.route_epoch)
+    route_epoch_floor_ = std::max(route_epoch_floor_, epoch);
+  std::fill(agent_pool_.route_epoch.begin(), agent_pool_.route_epoch.end(), route_epoch_floor_);
+  std::fill(agent_pool_.is_waiting_route.begin(), agent_pool_.is_waiting_route.end(), 0);
+  if (router_ep_) router_ep_->Clear();
+  if (mpr_ep_) mpr_ep_->Clear();
+
+  route_arena_.agent_spans.clear();
+  route_arena_.flat_edges.clear();
+  route_arena_.flat_etas_sec.clear();
+  route_arena_.flat_exit_sec.clear();
+
+  if constexpr (ROUTER_TRAFFIC_ENABLED) {
+    auto* vol_mgr = router_manager_.get_volume_manager();
+    if (vol_mgr) {
+      router_manager_.ClearForecast();
+    }
+  }
+
+  num_agents_ = 0;
+  last_respawn_idx_ = 0;
+  routes_computed_.store(0);
+  total_visited_nodes_.store(0);
+  total_route_cycles_.store(0);
+  profiled_routes_count_.store(0);
+  total_completed_routes_ = 0;
+  completed_travel_time_sec_ = 0.0;
+  completed_travel_time_sq_sec2_ = 0.0;
+  completed_travel_time_count_ = 0;
+  completed_demand_time_sec_ = 0.0;
+  completed_external_wait_sec_ = 0.0;
+  requested_trips_ = 0;
+  // Конфигурация demand tape задаётся до SpawnAgents и должна пережить сброс
+  // физического состояния. Сбрасываем только счётчики и курсоры текущего запуска.
+  demand_tape_agent_next_.clear();
+  demand_tape_backlog_.clear();
+  demand_tape_nonempty_agents_.clear();
+  forecast_invalidated_for_single_fifo_ = false;
+  demand_tape_recorded_events_ = 0;
+  demand_tape_due_events_ = 0;
+  demand_tape_dispatched_events_ = 0;
+  demand_tape_pending_events_ = demand_tape_replay_ ? demand_tape_loaded_events_ : 0;
+  demand_tape_tape_index_ = 0;
+  initial_demand_hash_ = 0;
+  demand_sequence_hash_ = 14695981039346656037ull;
+  teleported_jam_count_ = 0;
+  strict_so_cap_cycle_ticks_.store(0, std::memory_order_relaxed);
+  strict_so_cap_teleport_ticks_.store(0, std::memory_order_relaxed);
+  strict_so_cap_heads_released_ = 0;
+  strict_so_cap_returns_ = 0;
+  strict_cap_hold_occupancy_ = 0;
+  strict_cap_trace_ = {};
+  trip_request_sim_time_.clear();
+  trip_requested_.clear();
+  trip_finished_.clear();
+  trip_started_.clear();
+  waiting_admission_.clear();
+  admission_queue_.clear();
+  total_successful_routes_ = 0;
+  total_failed_routes_ = 0;
+  total_discarded_routes_ = 0;
+  total_stale_routes_ = 0;
+  total_stale_initial_routes_ = 0;
+  total_stale_reroute_routes_ = 0;
+  total_reroute_retries_ = 0;
+  total_reroute_terminal_failures_ = 0;
+  reroute_contexts_.clear();
+  suppress_mpr_.clear();
+  suppressed_mpr_progress_.clear();
+  reroute_count_.store(0);
+  total_spawns_.store(0);
+  tti_count_.store(0);
+  tti_sum_ = 0.0;
+  tti_sq_sum_ = 0.0;
+  lifetime_tti_count_ = 0;
+  lifetime_tti_sum_ = 0.0;
+  lifetime_tti_sq_sum_ = 0.0;
+  planned_vs_actual_lifetime_sum_ = 0.0;
+  planned_vs_actual_sum_ = 0.0;
+  forecast_build_count_ = 0;
+  forecast_attempt_count_ = 0;
+  forecast_valid_count_ = 0;
+  forecast_invalid_count_ = 0;
+  forecast_limited_count_ = 0;
+  forecast_publish_count_ = 0;
+  forecast_publish_failure_count_ = 0;
+  forecast_approximation_limited_count_ = 0;
+  forecast_build_wall_time_ms_ = 0.0;
+  forecast_last_invalid_reason_.clear();
+  forecast_last_diagnostics_ = {};
+  current_sim_time_ = 0.0f;
+  last_mpr_tick_sim_sec_ = 0;
+
+  std::fill(live_edge_volumes_.begin(), live_edge_volumes_.end(), 0);
+  std::fill(max_live_volumes_.begin(), max_live_volumes_.end(), 0);
+  if (queue_edge_volumes_) {
+    for (size_t i = 0; i < router_manager_.num_edges(); ++i) {
+      queue_edge_volumes_[i].store(0, std::memory_order_relaxed);
+    }
+  }
+  std::fill(agent_pool_.status.begin(), agent_pool_.status.end(), data_provider::AgentStatus::INACTIVE);
+  std::fill(agent_pool_.in_queue.begin(), agent_pool_.in_queue.end(), 0);
+  std::fill(agent_pool_.spillback_wait_position.begin(), agent_pool_.spillback_wait_position.end(),
+            data_provider::AgentPool::kNoSpillbackWaitPosition);
+  agent_pool_.spillback_wait_queue.clear();
+  agent_pool_.cap_hold_queue.clear();
+  agent_pool_.transition_queue.clear();
+  agent_pool_.virtual_buffer_queue.clear();
+  std::fill(trip_free_flow_sec_.begin(), trip_free_flow_sec_.end(), 0.0f);
+  std::fill(trip_planned_sec_.begin(), trip_planned_sec_.end(), 0.0f);
+  std::fill(trip_spawn_sim_time_.begin(), trip_spawn_sim_time_.end(), 0.0f);
+
+  if (num_agents_ > 0) {
+    const size_t arena_cap = std::min<size_t>(static_cast<size_t>(num_agents_) * 64, 64ULL * 1024 * 1024);
+    route_arena_.flat_edges.reserve(arena_cap);
+    route_arena_.flat_etas_sec.reserve(arena_cap);
+  }
+
+  // Restart router worker if it was running
+  if (was_running) {
+    keep_running_ = true;
+    StartRouterWorker();
+  }
+}
+
+void TrafficEngine::SpawnAgents(uint32_t num_agents, uint16_t asf,
+                                const std::vector<double> &wp_probs,
+                                uint32_t seed) {
+  if (!is_initialized_)
+    return;
+
+  if (demand_tape_replay_) {
+    for (const auto &ev : demand_tape_.events) {
+      if (ev.agent_id >= num_agents) {
+        throw std::runtime_error("logical agent_id demand tape вне пула");
+      }
+    }
+  }
+
+  ResetState();
+  if (num_agents != 0 &&
+      ((!demand_tape_replay_ && route_epoch_floor_ >= std::numeric_limits<uint32_t>::max() - 1u) ||
+       (demand_tape_replay_ && route_epoch_floor_ == std::numeric_limits<uint32_t>::max())))
+    throw std::overflow_error("Исчерпаны эпохи маршрутов после сброса");
+  num_agents_ = num_agents;
+  asf_ = asf;
+  router_manager_.SetLiveVolumes(live_edge_volumes_.data(), asf_);
+
+  std::vector<RouteRequest> initial_requests;
+
+  if (demand_tape_replay_) {
+    // Воспроизведение не вызывает ScenarioGenerator: все поездки должны
+    // происходить только из immutable событий загруженной ленты.
+    agent_pool_.Allocate(num_agents);
+    demand_tape_agent_next_.assign(num_agents, 0);
+    demand_tape_backlog_.assign(num_agents, {});
+  } else {
+    data_provider::ScenarioGenerator::SpawnRandomAgents(
+        agent_pool_, num_agents,
+        static_cast<uint32_t>(router_manager_.num_edges()), asf, initial_requests,
+        &hub_scenario_mgr_, static_cast<uint32_t>(current_sim_time_), wp_probs,
+        seed);
+  }
+
+  // Номер первой новой заявки больше всех номеров предыдущего поколения.
+  for (auto& epoch : agent_pool_.route_epoch) epoch += route_epoch_floor_;
+  for (auto& request : initial_requests) request.epoch = agent_pool_.route_epoch[request.agent_id];
+  trip_epoch_.assign(num_agents, 0);
+  trip_priority_meta_.assign(num_agents, {});
+
+  // RouteArena resizes automatically in UpdateRoute
+
+  // Allocate per-agent trip tracking buffers
+  trip_free_flow_sec_.assign(num_agents, 0.0f);
+  trip_planned_sec_.assign(num_agents, 0.0f);
+  trip_spawn_sim_time_.assign(num_agents, 0.0f);
+  trip_request_sim_time_.assign(num_agents, 0.0f);
+  trip_requested_.assign(num_agents, 0);
+  trip_finished_.assign(num_agents, 0);
+  trip_started_.assign(num_agents, 0);
+  suppress_mpr_.assign(num_agents, 0);
+  suppressed_mpr_progress_.assign(num_agents, 0);
+  waiting_admission_.assign(num_agents, 0);
+  admission_queue_.clear();
+  admission_queue_.reserve(num_agents);
+  respawn_generator_.seed(seed ^ 0x9E3779B9u);
+  initial_demand_hash_ = 14695981039346656037ull;
+
+  if (demand_tape_replay_) {
+    // В тестовом deterministic-режиме due-записи раскрываются в Step(0/1)
+    // model-time фазе; async DispatchReplayDueEvents здесь запрещён.
+    if (!deterministic_route_injection_for_test_)
+      DispatchReplayDueEvents();
+  } else {
+    for (const auto &request : initial_requests) {
+      RecordDemandRequest(request, static_cast<double>(current_sim_time_));
+      trip_requested_[request.agent_id] = 1;
+      ++requested_trips_;
+      const auto mix = [this](uint32_t value) {
+        for (int byte = 0; byte < 4; ++byte) {
+          const auto part = static_cast<uint8_t>((value >> (byte * 8)) & 0xffu);
+          initial_demand_hash_ ^= part;
+          initial_demand_hash_ *= 1099511628211ull;
+          demand_sequence_hash_ ^= part;
+          demand_sequence_hash_ *= 1099511628211ull;
+        }
+      };
+      mix(request.agent_id);
+      mix(request.num_waypoints);
+      for (uint8_t w = 0; w < request.num_waypoints; ++w) mix(request.waypoints[w]);
+      mix(request.asf);
+      mix(static_cast<uint32_t>(current_sim_time_));
+    }
+  }
+
+  // Первые запросы используют выбранный режим поля при нулевой физической
+  // загрузке: агенты ещё не допущены в сеть.
+  router_manager_.SetLiveVolumes(live_edge_volumes_.data(), asf_);
+  router_manager_.UpdateOracleField(static_cast<uint32_t>(current_sim_time_));
+  if (!demand_tape_replay_ && !initial_requests.empty()) {
+    mpr_ep_->Send(initial_requests);
+    if (demand_tape_writer_)
+      demand_tape_dispatched_events_ += initial_requests.size();
+  }
+
+  for (uint32_t i = 0; i < num_agents; ++i) {
+    float length = router_manager_.get_edge_length(agent_pool_.current_edge[i]);
+    agent_pool_.inv_edge_length_m[i] =
+        (length > 0.001f) ? (1.0f / length) : 1.0f;
+  }
+}
+
+void TrafficEngine::Warmup(const std::atomic<bool> *abort_flag) {
+  if (!is_initialized_)
+    return;
+
+  auto last_progress = std::chrono::steady_clock::now();
+  while (GetWaitingSpawnAgents() > 0) {
+    if (abort_flag && !abort_flag->load())
+      break;
+
+    HandleResponses();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_progress >= std::chrono::seconds(5)) {
+      std::cout << "[warmup] вычислено=" << GetRoutesComputed()
+                << " ожидают=" << GetWaitingSpawnAgents() << std::endl;
+      last_progress = now;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  BuildAndPublishForecast();
+  router_manager_.SetLiveVolumes(live_edge_volumes_.data(), asf_);
+  router_manager_.UpdateOracleField(static_cast<uint32_t>(current_sim_time_));
+}
+
+void TrafficEngine::Warmup(uint32_t num_agents,
+                           const std::atomic<bool> *abort_flag) {
+  SpawnAgents(num_agents, 50);
+  Warmup(abort_flag);
+}
+
+void TrafficEngine::Run() {
+  keep_running_ = true;
+  const float dt = 0.1f; // High-precision 100ms physics steps
+
+  while (keep_running_) {
+    auto tick_start = std::chrono::steady_clock::now();
+
+    Step(dt);
+    UpdateTelemetry();
+
+    // Throttling Logic
+    auto tick_end = std::chrono::steady_clock::now();
+    auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+        tick_end - tick_start);
+
+    float accel = target_accel_.load();
+    if (accel > 0.0f) {
+      auto target_micros = static_cast<long long>((dt / accel) * 1000000.0f);
+      if (elapsed.count() < target_micros) {
+        std::this_thread::sleep_for(
+            std::chrono::microseconds(target_micros - elapsed.count()));
+      }
+    } else {
+      // Paused: idle wait
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  }
+}
+
+void TrafficEngine::UpdateTelemetry() {
+  if (!telemetry_worker_)
+    return;
+
+  auto now = std::chrono::steady_clock::now();
+  auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      now - last_telemetry_time_);
+
+  // Throttle telemetry collection based on telemetry_fps_
+  float interval_ms = 1000.0f / std::max(1.0f, telemetry_fps_.load());
+  if (elapsed.count() < interval_ms)
+    return;
+
+  auto &buffer = telemetry_worker_->GetInactiveBuffer();
+  buffer.clear();
+
+  // Copy only active agents (SoA to AoS conversion for network)
+  for (uint32_t i = 0; i < num_agents_; ++i) {
+    if (agent_pool_.IsDriving(i)) {
+      common::net::AgentState state;
+      state.agent_id = i;
+      state.current_edge = agent_pool_.current_edge[i];
+      state.pos_meters = agent_pool_.pos_meters[i];
+      buffer.push_back(state);
+    }
+  }
+
+  common::net::TelemetryHeader header;
+  header.tick_id = static_cast<uint32_t>(current_sim_time_ * 10); // 0.1s ticks
+  header.current_sim_time = current_sim_time_;
+  header.num_agents = static_cast<uint32_t>(buffer.size());
+
+  // TPS calculation
+  header.current_tps = 1000.0f / elapsed.count();
+
+  telemetry_worker_->Publish(header);
+  last_telemetry_time_ = now;
+}
+void TrafficEngine::Step(float dt) {
+  if (!is_initialized_)
+    return;
+  if (!std::isfinite(dt) || dt < 0.0f)
+    throw std::invalid_argument("TrafficEngine::Step получил недопустимый dt");
+  if (priority_merge_enabled_) PreflightPriorityState();
+
+  float old_sim_time = current_sim_time_;
+
+  // Phase 1: Locomotion with Sub-Stepping (Quantum Teleportation Prevention)
+  const float MAX_SAFE_DT = 1.0f;
+  int sub_steps = std::max(1, static_cast<int>(std::ceil(dt / MAX_SAFE_DT)));
+  float actual_dt = dt / static_cast<float>(sub_steps);
+
+  std::vector<uint32_t> completed_agents_buf;
+
+  static const bool prof_enabled = (std::getenv("TRAFFIC_PROFILE") != nullptr);
+  static uint64_t prof_ticks = 0;
+  static double prof_kin_ms = 0, prof_v2_ms = 0, prof_rest_ms = 0;
+  const auto t_step0 = std::chrono::steady_clock::now();
+
+  for (int i = 0; i < sub_steps; ++i) {
+    auto ctx = MakePhysicsContext(static_cast<uint32_t>(current_sim_time_));
+    ctx.completed_agents_out = &completed_agents_buf;
+    ctx.active_agents = &active_agents_;
+
+    const auto t_k0 = std::chrono::steady_clock::now();
+    if (!kin_system_.AdvanceKinematics(actual_dt, ctx))
+      throw std::logic_error("Строгий CAP отклонил снимок до физического движения");
+    const auto t_k1 = std::chrono::steady_clock::now();
+    if (prof_enabled) prof_kin_ms += std::chrono::duration<double, std::milli>(t_k1 - t_k0).count();
+    if (ctx.strict_cap_enabled)
+      ctx.current_time_sec = static_cast<uint32_t>(current_sim_time_ + actual_dt);
+    const auto t_v0 = std::chrono::steady_clock::now();
+    static const bool lane_physics_enabled = []() {
+      const char* env = std::getenv("TRAFFIC_LANE_PHYSICS");
+      return env && std::atoi(env) != 0;
+    }();
+    static thread_local std::vector<double> lane_credit_buf;
+    if (lane_physics_enabled) {
+      if (lane_credit_buf.size() != ctx.edge_count) {
+        lane_credit_buf.assign(ctx.edge_count, 0.0);
+      }
+      for (uint32_t e = 0; e < ctx.edge_count; ++e) {
+        const uint32_t lanes_e = (ctx.edge_attributes != nullptr) ? std::max<uint32_t>(1u, ctx.edge_attributes[e].lanes) : 1u;
+        const double max_burst = static_cast<double>(lanes_e);
+        lane_credit_buf[e] = std::min(max_burst, lane_credit_buf[e] + static_cast<double>(lanes_e) / 1.8);
+      }
+      ctx.lane_credit = lane_credit_buf.data();
+    }
+    if (strict_so_config_.strict_priority_round_v2) {
+      StepStrictPriorityRoundV2(ctx);
+    } else {
+      if (kin_system_.ProcessTransitions(ctx) == data_provider::KinematicsSystem::kInvalidStrictTransition)
+        throw std::logic_error("Строгий CAP отклонил снимок перед переходами");
+    }
+    const auto t_v1 = std::chrono::steady_clock::now();
+    if (prof_enabled) prof_v2_ms += std::chrono::duration<double, std::milli>(t_v1 - t_v0).count();
+    current_sim_time_ += actual_dt;
+
+    // Один источник завершений включает и физическую сеть, и виртуальный буфер.
+    total_completed_routes_ += completed_agents_buf.size();
+    // Process completed agents for TTI calculation
+    if (!completed_agents_buf.empty()) {
+      double local_tti_sum = 0.0;
+      double local_tti_sq_sum = 0.0;
+      double local_pva_sum = 0.0;
+      uint32_t local_tti_count = 0;
+
+      for (uint32_t agent_id : completed_agents_buf) {
+        trip_finished_[agent_id] = 1;
+        if (reroute_contexts_.erase(agent_id) != 0) ++total_reroute_terminal_failures_;
+        suppress_mpr_[agent_id] = 0;
+        completed_demand_time_sec_ += std::max(0.0f, current_sim_time_ - trip_request_sim_time_[agent_id]);
+        completed_external_wait_sec_ += std::max(0.0f, trip_spawn_sim_time_[agent_id] - trip_request_sim_time_[agent_id]);
+        float free_flow = trip_free_flow_sec_[agent_id];
+        float planned = trip_planned_sec_[agent_id];
+        float real_time = current_sim_time_ - trip_spawn_sim_time_[agent_id];
+
+        if (real_time > 0.0f) {
+          const double completed_time = static_cast<double>(real_time);
+          completed_travel_time_sec_ += completed_time;
+          completed_travel_time_sq_sec2_ += completed_time * completed_time;
+          extern std::vector<float> g_completed_trip_sec;
+          extern double g_completed_tkin_sum;
+          extern uint64_t g_completed_tkin_cnt;
+          g_completed_trip_sec.push_back(real_time);
+          if (free_flow > 0.0f) {
+            g_completed_tkin_sum += static_cast<double>(free_flow);
+            ++g_completed_tkin_cnt;
+          }
+          ++completed_travel_time_count_;
+        }
+
+        if (free_flow > 1.0f && real_time > 1.0f) {
+          const double trip_tti = static_cast<double>(real_time / free_flow);
+          local_tti_sum += trip_tti;
+          local_tti_sq_sum += trip_tti * trip_tti;
+          float p_denom = (planned > 1.0f) ? planned : free_flow;
+          local_pva_sum += static_cast<double>(real_time / p_denom);
+          local_tti_count++;
+        }
+      }
+
+      if (local_tti_count > 0) {
+        tti_count_.fetch_add(local_tti_count, std::memory_order_relaxed);
+        lifetime_tti_count_ += local_tti_count;
+        // Only the engine step thread writes these cumulative travel observations.
+        tti_sum_ += local_tti_sum;
+        tti_sq_sum_ += local_tti_sq_sum;
+        lifetime_tti_sum_ += local_tti_sum;
+        lifetime_tti_sq_sum_ += local_tti_sq_sum;
+        planned_vs_actual_lifetime_sum_ += local_pva_sum;
+        planned_vs_actual_sum_ += local_pva_sum;
+      }
+      completed_agents_buf.clear();
+    }
+    // Допуск относится уже к новому времени: выпущенный агент не едет
+    // задним числом в только что завершившемся физическом подшаге.
+    HandleResponses();
+    if (const char* env_sf = std::getenv("TRAFFIC_ORACLE_SINGLE_FIFO_COST"); env_sf && std::atoi(env_sf) > 0) {
+    if (auto* or_ptr = router_manager_.GetOracleRouter()) {
+      or_ptr->SetSingleFifoCapacities(edge_gate_capacities_.data(), edge_gate_capacities_.size(), true);
+    }
+  }
+  if (!strict_so_config_.strict_priority_round_v2 &&
+        ctx.strict_cap_enabled && !test_strict_cap_release_disabled_ &&
+        i + 1 == sub_steps && dt > 0.0f) {
+      // Проверяем дедлок после обычных переходов и допуска на дорогу.
+      ctx.current_time_sec = static_cast<uint32_t>(current_sim_time_);
+      ctx.strict_cap_cycle_detected = StrictSoDetectWaitForCycle();
+      if (ctx.strict_cap_cycle_detected)
+        strict_so_cap_cycle_ticks_.fetch_add(1, std::memory_order_relaxed);
+      kin_system_.ProcessStrictCap(dt, ctx);
+    }
+  }
+
+  if (prof_enabled) {
+    const auto t_step1 = std::chrono::steady_clock::now();
+    const double total_ms = std::chrono::duration<double, std::milli>(t_step1 - t_step0).count();
+    prof_rest_ms += total_ms;
+    ++prof_ticks;
+    if (prof_ticks % 50 == 0) {
+      std::fprintf(stderr, "[PROF] ticks=%llu avg_total=%.2fms avg_kin=%.2fms avg_v2=%.2fms avg_rest=%.2fms active=%zu\n",
+                   (unsigned long long)prof_ticks, prof_rest_ms / 50.0, prof_kin_ms / 50.0, prof_v2_ms / 50.0,
+                   (prof_rest_ms - prof_kin_ms - prof_v2_ms) / 50.0, active_agents_.size());
+      prof_kin_ms = prof_v2_ms = prof_rest_ms = 0.0;
+    }
+  }
+  // Пустой путь физического агента — нарушение состояния, не скрытый финиш.
+  for (const uint32_t i : active_agents_) {
+    const auto status = agent_pool_.status[i];
+    if ((status == data_provider::AgentStatus::ACTIVE_FREE_FLOW ||
+         status == data_provider::AgentStatus::ACTIVE_QUEUE) &&
+        agent_pool_.is_waiting_route[i] == 0 &&
+        route_arena_.GetRoute(i).empty()) {
+      throw std::logic_error("Физический агент без маршрута: " + std::to_string(i));
+    }
+  }
+
+  // Phase 2: Decision Making (MPR - Mesoscopic Path Rerouting)
+  uint32_t sim_sec = static_cast<uint32_t>(current_sim_time_);
+  while (!test_mpr_disabled_ && sim_sec > last_mpr_tick_sim_sec_) {
+    last_mpr_tick_sim_sec_++;
+    // Допустим, роутер держит 4000 QPS.
+    // ticks_per_real_sec = 25.0f * (accel / 10.0f);
+    // tokens_this_tick = 4000 / ticks_per_real_sec;
+    float accel = target_accel_.load();
+    int reroute_tokens =
+        std::max(1, static_cast<int>(4000.0f / (25.0f * (accel / 10.0f))));
+
+    mpr_requests_buffer_.clear();
+    CollectRerouteRetries(last_mpr_tick_sim_sec_, reroute_tokens);
+    const auto retries = mpr_requests_buffer_.size();
+    mpr_engine_->Tick(last_mpr_tick_sim_sec_, agent_pool_, route_arena_,
+                      mpr_requests_buffer_, reroute_tokens, suppress_mpr_, suppressed_mpr_progress_);
+    auto requests = std::span(mpr_requests_buffer_).subspan(retries);
+    RegisterRerouteRequests(requests);
+
+    if (!mpr_requests_buffer_.empty()) {
+      // Старый ALT-путь остаётся забронирован до успешной замены: при отказе
+      // роутера физический агент продолжает движение по нему.
+      mpr_ep_->Send(mpr_requests_buffer_);
+    }
+  }
+
+  // Сдвигаем окно времени в корзинках, чтобы зачистить прошедший трафик
+  if constexpr (ROUTER_TRAFFIC_ENABLED) {
+    auto vol_mgr = router_manager_.get_volume_manager();
+    if (vol_mgr) {
+      vol_mgr->advance_time(static_cast<uint32_t>(old_sim_time),
+                            static_cast<uint32_t>(current_sim_time_));
+    }
+  }
+
+  // Запросы MPR уже отправлены выше. Новый буфер содержит только новый спрос,
+  // иначе последний пакет MPR отправлялся повторно даже при respawn=false.
+  mpr_requests_buffer_.clear();
+  if (demand_tape_replay_) {
+    if (!deterministic_route_injection_for_test_) {
+      DispatchReplayDueEvents();
+    }
+  }
+  // Phase 2.5: Diurnal Active Volume Control & Zero-Teleportation Trip Chaining
+  if (diurnal_profile_enabled_.load() && !demand_tape_replay_ && !test_respawn_disabled_) {
+    auto &rec_gen = respawn_generator_;
+
+    uint32_t current_active = GetDrivingAgents() + GetReroutingAgents() + GetWaitingSpawnAgents() + GetWaitingAdmissionAgents() + GetVirtualBufferAgents();
+    float target_ratio = hub_scenario_mgr_.GetTargetActiveRatio(static_cast<uint32_t>(current_sim_time_));
+    uint32_t target_active = static_cast<uint32_t>(std::round(num_agents_ * target_ratio));
+
+    if (current_active < target_active) {
+      uint32_t needed = target_active - current_active;
+      uint32_t respawn_quota = std::min(needed, 1000u);
+      mpr_requests_buffer_.clear();
+
+      uint32_t i = last_respawn_idx_;
+      for (uint32_t count = 0; count < num_agents_ && respawn_quota > 0;
+           ++count) {
+        if (agent_pool_.status[i] == data_provider::AgentStatus::INACTIVE &&
+            agent_pool_.is_waiting_route[i] == 0 && !waiting_admission_[i] &&
+            (!trip_requested_[i] || trip_finished_[i]) &&
+            agent_pool_.route_epoch[i] != std::numeric_limits<uint32_t>::max() &&
+            hub_scenario_mgr_.ShouldWakeupAgent(i, agent_pool_, static_cast<uint32_t>(current_sim_time_), target_ratio, rec_gen)) {
+          respawn_quota--;
+          auto [start_edge, target_edge] = hub_scenario_mgr_.GeneratePairForAgent(
+              i, agent_pool_, static_cast<uint32_t>(current_sim_time_),
+              static_cast<uint32_t>(router_manager_.num_edges()), rec_gen);
+
+          if (start_edge == 0) start_edge = (agent_pool_.home_edge[i] != 0) ? agent_pool_.home_edge[i] : 1;
+          if (target_edge == 0) target_edge = (agent_pool_.work_edge[i] != 0) ? agent_pool_.work_edge[i] : 2;
+
+          agent_pool_.current_edge[i] = start_edge;
+          agent_pool_.pos_meters[i] = 0.0f;
+          agent_pool_.velocity_mps[i] = 0.0f;
+          // Сброс прогресса маршрута предыдущей поездки.
+          // Без этого GetWaitingSpawnAgents() не учитывает агента (route_progress_idx > 0).
+          agent_pool_.route_progress_idx[i] = 0;
+          // Новая поездка ещё не начата, даже если её маршрут будет готов.
+          trip_free_flow_sec_[i] = 0.0f;
+          trip_planned_sec_[i] = 0.0f;
+          trip_spawn_sim_time_[i] = 0.0f;
+          trip_started_[i] = 0;
+          waiting_admission_[i] = 0;
+          route_arena_.UpdateRoute(i, {}, {}, {});
+          trip_request_sim_time_[i] = current_sim_time_;
+          trip_requested_[i] = 1;
+          trip_finished_[i] = 0;
+          ++requested_trips_;
+          for (const uint32_t value : {i, start_edge, target_edge,
+                                       static_cast<uint32_t>(current_sim_time_), static_cast<uint32_t>(asf_)}) {
+            for (int byte = 0; byte < 4; ++byte) {
+              demand_sequence_hash_ ^= (value >> (byte * 8)) & 0xffu;
+              demand_sequence_hash_ *= 1099511628211ull;
+            }
+          }
+
+          float length = edge_lengths_cache_.empty()
+                             ? router_manager_.get_edge_length(start_edge)
+                             : edge_lengths_cache_[start_edge];
+          agent_pool_.inv_edge_length_m[i] =
+              (length > 0.001f) ? (1.0f / length) : 1.0f;
+
+          // Статус остаётся INACTIVE до получения маршрута — кинематика не двигает машину до спавна.
+          agent_pool_.status[i] = data_provider::AgentStatus::INACTIVE;
+          agent_pool_.is_waiting_route[i] = 1;
+          agent_pool_.route_epoch[i]++;
+
+          agent_pool_.total_waypoints[i] = 2;
+          agent_pool_.next_waypoint_idx[i] = 1;
+          agent_pool_.waypoints[i][0] = start_edge;
+          agent_pool_.waypoints[i][1] = target_edge;
+
+          traffic::common::net::RouteRequest req;
+          req.agent_id = i;
+          req.epoch = agent_pool_.route_epoch[i];
+          req.asf = asf_;
+          req.current_time_sec = static_cast<uint32_t>(current_sim_time_);
+          req.num_waypoints = 2;
+          req.waypoints[0] = start_edge;
+          req.waypoints[1] = target_edge;
+
+          RecordDemandRequest(req, static_cast<double>(current_sim_time_));
+           mpr_requests_buffer_.push_back(std::move(req));
+        }
+        i = (i + 1) % num_agents_;
+      }
+      last_respawn_idx_ = i;
+    }
+  }
+  if (!mpr_requests_buffer_.empty()) {
+    if (demand_tape_writer_)
+      demand_tape_dispatched_events_ += mpr_requests_buffer_.size();
+    mpr_ep_->Send(mpr_requests_buffer_);
+  }
+
+  // Phase 3: Route Integration (Apply responses to Route Arena)
+  HandleResponses();
+  BuildAndPublishForecast();
+  ServiceOracleFieldMaintenance(old_sim_time, current_sim_time_);
+  // Маршрутизатор читает отдельный неизменяемый снимок, не физический массив.
+  router_manager_.SetLiveVolumes(live_edge_volumes_.data(), asf_);
+}
+
+void TrafficEngine::ServiceOracleFieldMaintenance(float old_sim_time,
+                                                   float new_sim_time) {
+  if constexpr (!ROUTER_TRAFFIC_ENABLED) {
+    (void)old_sim_time;
+    (void)new_sim_time;
+    return;
+  }
+  if (!router_manager_.IsUsingOracle()) return;
+  static const bool disable_oracle_refresh = []() {
+    const char* v = std::getenv("TRAFFIC_DISABLE_ORACLE_REFRESH");
+    return v && std::string(v) == "1";
+  }();
+  if (disable_oracle_refresh) return;
+  static const uint32_t oracle_refresh_sec = []() {
+    const char* v = std::getenv("TRAFFIC_ORACLE_REFRESH_SEC");
+    if (v && *v) {
+      const long val = std::strtol(v, nullptr, 10);
+      if (val > 0) return static_cast<uint32_t>(val);
+    }
+    return static_cast<uint32_t>(router::control::RouterManager::kOracleFieldUpdateIntervalSec);
+  }();
+
+  const uint32_t old_slot_120 =
+      static_cast<uint32_t>(old_sim_time) / oracle_refresh_sec;
+  const uint32_t new_slot_120 =
+      static_cast<uint32_t>(new_sim_time) / oracle_refresh_sec;
+  if (new_slot_120 <= old_slot_120) return;
+
+  const int chunk_idx = static_cast<int>(new_slot_120 % 8);
+  // Вызов выполняется только в потоке симуляции после обработки маршрутов.
+  // Он не ставит задачи в router_pool_, поэтому WaitForAll() не блокируется
+  // зональным расчётом; RouterManager сам защищает снимок и поле mutex-ом.
+  router_manager_.UpdateOracleFieldChunk(
+      chunk_idx * 64, 64, static_cast<uint32_t>(new_sim_time));
+}
+
+void TrafficEngine::BuildAndPublishForecast() {
+  if (!is_initialized_ || live_edge_volumes_.empty()) return;
+
+  ++forecast_build_count_;
+  ++forecast_attempt_count_;
+  const size_t edge_count = live_edge_volumes_.size();
+  if (strict_so_config_.single_fifo_ignore_lanes) {
+    ++forecast_invalid_count_;
+    forecast_last_invalid_reason_ = "single_fifo_ignore_lanes_forecast_disabled";
+    forecast_last_diagnostics_ = {};
+    forecast_last_diagnostics_.valid = false;
+    forecast_last_diagnostics_.invalid_reason = forecast_last_invalid_reason_;
+    if (!forecast_invalidated_for_single_fifo_) {
+      router_manager_.InvalidateForecast(forecast_last_invalid_reason_);
+      forecast_invalidated_for_single_fifo_ = true;
+    }
+    return;
+  }
+  std::vector<router::control::ForecastEdge> edges(edge_count);
+  const auto* attrs = router_manager_.get_edge_attributes_ptr();
+  if (!attrs) {
+    ++forecast_invalid_count_;
+    forecast_last_invalid_reason_ = "Отсутствуют обязательные атрибуты физических сегментов";
+    if (!forecast_invalidated_for_single_fifo_) {
+      router_manager_.InvalidateForecast(forecast_last_invalid_reason_);
+      forecast_invalidated_for_single_fifo_ = true;
+    }
+    return;
+  }
+  for (size_t edge = 0; edge < edge_count; ++edge) {
+    const float length = edge_lengths_cache_.empty()
+        ? router_manager_.get_edge_length(static_cast<traffic::EdgeID>(edge))
+        : edge_lengths_cache_[edge];
+    const float free_time = attrs[edge].t_free_base;
+    const float visual_capacity = static_cast<float>(router_manager_.get_edge_capacity(
+        static_cast<traffic::EdgeID>(edge)));
+    const float jam_capacity = static_cast<float>(router_manager_.get_edge_physical_capacity(
+        static_cast<traffic::EdgeID>(edge)));
+    const float curvature = traffic::physics::DavidsonJByClass(attrs[edge].highway_class);
+    edges[edge] = {length, free_time, visual_capacity, jam_capacity,
+                   static_cast<float>(live_edge_volumes_[edge]), curvature};
+  }
+
+  std::vector<std::vector<traffic::EdgeID>> paths;
+  std::vector<router::control::ForecastVehicle> vehicles;
+  paths.reserve(agent_pool_.Size());
+  vehicles.reserve(agent_pool_.Size());
+  for (uint32_t agent = 0; agent < agent_pool_.Size(); ++agent) {
+    const auto status = agent_pool_.status[agent];
+    if (status != data_provider::AgentStatus::ACTIVE_FREE_FLOW &&
+        status != data_provider::AgentStatus::ACTIVE_QUEUE) continue;
+
+    const auto route = route_arena_.GetRoute(agent);
+    const uint16_t progress = agent_pool_.route_progress_idx[agent];
+    if (route.empty() || progress >= route.size() ||
+        agent_pool_.current_edge[agent] >= edge_count) {
+      paths.emplace_back();
+      vehicles.push_back({agent, traffic::INVALID_NODE, 0.0, 0.0,
+                          status == data_provider::AgentStatus::ACTIVE_QUEUE,
+                          paths.back()});
+      continue;
+    }
+
+    paths.emplace_back(route.begin() + progress, route.end());
+    vehicles.push_back({agent, agent_pool_.current_edge[agent],
+                        static_cast<double>(agent_pool_.pos_meters[agent]),
+                        static_cast<double>(agent_pool_.velocity_mps[agent]),
+                        status == data_provider::AgentStatus::ACTIVE_QUEUE ||
+                            agent_pool_.in_queue[agent] != 0,
+                        paths.back()});
+  }
+
+  auto* volume_manager = router_manager_.get_volume_manager();
+  if (!volume_manager) {
+    forecast_last_invalid_reason_ = "Менеджер прогноза не инициализирован";
+    return;
+  }
+  auto snapshot = volume_manager->BuildForecast(
+      vehicles, edges, static_cast<double>(current_sim_time_));
+  forecast_build_wall_time_ms_ += snapshot.diagnostics.build_wall_time_ms;
+  snapshot.diagnostics.publication_time_sec = static_cast<double>(current_sim_time_);
+  snapshot.diagnostics.publication_lag_sec = std::max(0.0,
+      snapshot.diagnostics.publication_time_sec - snapshot.diagnostics.observation_time_sec);
+  forecast_last_diagnostics_ = snapshot.diagnostics;
+  if (snapshot.diagnostics.limited) ++forecast_limited_count_;
+  if (snapshot.diagnostics.valid) {
+    ++forecast_valid_count_;
+    if (snapshot.diagnostics.approximation) ++forecast_approximation_limited_count_;
+  } else {
+    ++forecast_invalid_count_;
+    forecast_last_invalid_reason_ = snapshot.diagnostics.invalid_reason;
+    if (!forecast_invalidated_for_single_fifo_) {
+      router_manager_.InvalidateForecast(forecast_last_invalid_reason_);
+      forecast_invalidated_for_single_fifo_ = true;
+    }
+    return;
+  }
+  if (router_manager_.PublishForecast(std::move(snapshot))) {
+    ++forecast_publish_count_;
+    forecast_last_invalid_reason_.clear();
+    router_manager_.ServiceTemporalPolicyMaintenance(static_cast<double>(current_sim_time_));
+  } else {
+    ++forecast_publish_failure_count_;
+    forecast_last_invalid_reason_ = "RouterManager отклонил снимок прогноза";
+    if (!forecast_invalidated_for_single_fifo_) {
+      router_manager_.InvalidateForecast(forecast_last_invalid_reason_);
+      forecast_invalidated_for_single_fifo_ = true;
+    }
+  }
+}
+
+void TrafficEngine::EnableDemandTapeRecording(const std::filesystem::path& path) {
+  if (demand_tape_replay_) throw std::logic_error("Нельзя одновременно записывать и воспроизводить demand tape");
+  demand_tape_writer_ = std::make_unique<DemandTapeWriter>(path);
+  demand_tape_hash_.clear();
+}
+
+void TrafficEngine::FinalizeDemandTapeRecording() {
+  if (!demand_tape_writer_) return;
+  demand_tape_hash_ = demand_tape_writer_->Finalize();
+  demand_tape_writer_.reset();
+}
+
+void TrafficEngine::LoadDemandTapeForReplay(const std::filesystem::path& path) {
+  if (demand_tape_writer_) throw std::logic_error("Нельзя одновременно записывать и воспроизводить demand tape");
+  demand_tape_ = LoadDemandTape(path);
+  demand_tape_hash_ = demand_tape_.sha256;
+  demand_tape_loaded_events_ = demand_tape_.events.size();
+  demand_tape_agent_next_.assign(agent_pool_.Size(), 0);
+  demand_tape_backlog_.assign(agent_pool_.Size(), {});
+  demand_tape_nonempty_agents_.clear();
+  demand_tape_replay_ = true;
+  diurnal_profile_enabled_.store(false);
+}
+
+void TrafficEngine::RecordDemandRequest(const RouteRequest& request, double due_time_sec) {
+  if (!demand_tape_writer_) return;
+  DemandTapeEvent event;
+  event.due_time_sec = due_time_sec;
+  event.agent_id = request.agent_id;
+  event.asf = request.asf;
+  event.waypoints.assign(request.waypoints.begin(), request.waypoints.begin() + request.num_waypoints);
+  demand_tape_writer_->Append(event);
+  ++demand_tape_recorded_events_;
+}
+
+namespace {
+std::vector<RouteResponse>& PrecomputedResponsesBuffer() {
+  static std::vector<RouteResponse> buf;
+  return buf;
+}
+std::vector<size_t>& PrecomputedEventIndicesBuffer() {
+  static std::vector<size_t> buf;
+  return buf;
+}
+}  // namespace
+
+void TrafficEngine::DispatchReplayDueEvents() {
+  if (!demand_tape_replay_) return;
+  mpr_requests_buffer_.clear();
+  PrecomputedEventIndicesBuffer().clear();
+
+  while (demand_tape_tape_index_ < demand_tape_.events.size() &&
+         demand_tape_.events[demand_tape_tape_index_].due_time_sec <= current_sim_time_) {
+    const size_t event_index = demand_tape_tape_index_++;
+    const auto& event = demand_tape_.events[event_index];
+    ++demand_tape_due_events_;
+    ++requested_trips_;
+    if (event.agent_id >= agent_pool_.Size())
+      throw std::runtime_error("logical agent_id demand tape вне пула");
+    const bool was_empty = demand_tape_backlog_[event.agent_id].empty();
+    demand_tape_backlog_[event.agent_id].push_back(event_index);
+    if (was_empty) demand_tape_nonempty_agents_.push_back(event.agent_id);
+  }
+
+  std::sort(demand_tape_nonempty_agents_.begin(), demand_tape_nonempty_agents_.end());
+  demand_tape_nonempty_agents_.erase(
+      std::unique(demand_tape_nonempty_agents_.begin(), demand_tape_nonempty_agents_.end()),
+      demand_tape_nonempty_agents_.end());
+  for (size_t idx = 0; idx < demand_tape_nonempty_agents_.size(); ++idx) {
+    const uint32_t id = demand_tape_nonempty_agents_[idx];
+    auto& queue = demand_tape_backlog_[id];
+    if (queue.empty()) continue;
+
+    // Новый immutable event запускается только после завершения предыдущей
+    // поездки этого логического агента. Его due_time никогда не сдвигается.
+    const bool busy = agent_pool_.is_waiting_route[id] != 0 ||
+        waiting_admission_[id] != 0 || agent_pool_.IsActive(id);
+    if (busy) continue;
+    if (agent_pool_.route_epoch[id] == std::numeric_limits<uint32_t>::max())
+      throw std::overflow_error("Исчерпаны эпохи маршрутов при воспроизведении спроса");
+    if (priority_merge_enabled_ &&
+        trip_epoch_[id] == std::numeric_limits<uint32_t>::max())
+      throw std::overflow_error("Исчерпаны эпохи поездок при воспроизведении спроса");
+
+    const size_t event_index = queue.front();
+    const auto& event = demand_tape_.events[event_index];
+    queue.pop_front();
+    if (demand_tape_pending_events_ > 0) --demand_tape_pending_events_;
+
+    agent_pool_.current_edge[id] = event.waypoints.front();
+    agent_pool_.pos_meters[id] = 0.0f;
+    agent_pool_.velocity_mps[id] = 0.0f;
+    agent_pool_.route_progress_idx[id] = 0;
+    agent_pool_.total_waypoints[id] = static_cast<uint8_t>(event.waypoints.size());
+    agent_pool_.next_waypoint_idx[id] = 1;
+    for (size_t w = 0; w < event.waypoints.size(); ++w)
+      agent_pool_.waypoints[id][w] = event.waypoints[w];
+    agent_pool_.route_epoch[id]++;
+    if (priority_merge_enabled_) {
+      trip_epoch_[id]++;
+      trip_priority_meta_[id] = {
+          event.priority_rank,
+          event.due_time_sec,
+          event.demand_ordinal,
+          trip_epoch_[id],
+          true,
+      };
+    }
+    agent_pool_.status[id] = data_provider::AgentStatus::INACTIVE;
+    agent_pool_.is_waiting_route[id] = 1;
+    agent_pool_.in_queue[id] = 0;
+    waiting_admission_[id] = 0;
+    trip_free_flow_sec_[id] = 0.0f;
+    trip_planned_sec_[id] = 0.0f;
+    trip_spawn_sim_time_[id] = 0.0f;
+    trip_request_sim_time_[id] = static_cast<float>(event.due_time_sec);
+    trip_requested_[id] = 1;
+    trip_finished_[id] = 0;
+    trip_started_[id] = 0;
+
+    RouteRequest request{};
+    request.agent_id = id;
+    request.epoch = agent_pool_.route_epoch[id];
+    if (priority_merge_enabled_) {
+      request.trip_epoch = trip_epoch_[id];
+      request.demand_ordinal = event.demand_ordinal;
+    }
+    request.num_waypoints = static_cast<uint8_t>(event.waypoints.size());
+    request.asf = event.asf;
+    request.current_time_sec = static_cast<uint32_t>(current_sim_time_);
+    for (uint8_t w = 0; w < request.num_waypoints; ++w)
+      request.waypoints[w] = event.waypoints[w];
+    mpr_requests_buffer_.push_back(request);
+    PrecomputedEventIndicesBuffer().push_back(event_index);
+    ++demand_tape_dispatched_events_;
+  }
+
+    if (!mpr_requests_buffer_.empty()) {
+    const char* precomp_env = std::getenv("TRAFFIC_PRECOMPUTED_ROUTES_FILE");
+    if (precomp_env && precomp_env[0] != '\0') {
+      static bool loaded = false;
+      static std::vector<std::vector<traffic::EdgeID>> precomp_paths;
+      if (!loaded) {
+        std::ifstream pf(precomp_env);
+        if (!pf) throw std::runtime_error(std::string("Cannot open precomputed routes: ") + precomp_env);
+        uint32_t idx = 0, lkin = 0;
+        size_t plen = 0;
+        while (pf >> idx >> lkin >> plen) {
+          if (idx >= precomp_paths.size()) precomp_paths.resize(idx + 1);
+          precomp_paths[idx].resize(plen);
+          for (size_t k = 0; k < plen; ++k) pf >> precomp_paths[idx][k];
+        }
+        loaded = true;
+      }
+      // Находим event_index по порядку demand_tape_dispatched_events_ - mpr_requests_buffer_.size() + i
+      // Но проще: в цикле выше мы уже знаем event_index, однако mpr_requests_buffer_ не хранит его.
+      // Поэтому используем request.demand_ordinal (он равен event_index в d1.tape) или просто
+      // перебираем mpr_requests_buffer_ и берём precomp_paths[req.demand_ordinal].
+      const auto& ev_indices = PrecomputedEventIndicesBuffer();
+      for (size_t i = 0; i < mpr_requests_buffer_.size(); ++i) {
+        const auto& req = mpr_requests_buffer_[i];
+        const size_t ev_idx = ev_indices[i];
+        if (ev_idx >= precomp_paths.size() || precomp_paths[ev_idx].empty()) {
+          throw std::runtime_error("Missing precomputed route for event " + std::to_string(ev_idx));
+        }
+        const auto& path = precomp_paths[ev_idx];
+        RouteResponse resp{};
+        resp.agent_id = req.agent_id;
+        resp.epoch = req.epoch;
+        resp.trip_epoch = req.trip_epoch;
+        resp.demand_ordinal = req.demand_ordinal;
+        resp.success = true;
+        resp.path_len = static_cast<uint32_t>(path.size());
+        resp.eta_len = resp.path_len;
+        resp.exit_len = resp.path_len;
+        for (uint32_t k = 0; k < resp.path_len; ++k) {
+          resp.path[k] = path[k];
+          resp.edge_etas_sec[k] = k;
+          resp.edge_exits_sec[k] = k + 1U;
+        }
+        PrecomputedResponsesBuffer().push_back(resp);
+      }
+      mpr_requests_buffer_.clear();
+    } else {
+      if (!deterministic_route_injection_for_test_)
+        mpr_ep_->Send(mpr_requests_buffer_);
+      mpr_requests_buffer_.clear();
+    }
+  }
+  demand_tape_nonempty_agents_.erase(
+      std::remove_if(demand_tape_nonempty_agents_.begin(), demand_tape_nonempty_agents_.end(),
+                     [&](uint32_t id) { return demand_tape_backlog_[id].empty(); }),
+      demand_tape_nonempty_agents_.end());
+}
+
+void TrafficEngine::EnableDeterministicRouteInjectionForTest() {
+  deterministic_route_injection_for_test_ = true;
+  test_admission_order_.clear();
+}
+
+void TrafficEngine::ReleaseDueEventsForTest() {
+  if (!deterministic_route_injection_for_test_ || !demand_tape_replay_)
+    throw std::logic_error("Exact due seam не включён");
+  while (demand_tape_tape_index_ < demand_tape_.events.size() &&
+         demand_tape_.events[demand_tape_tape_index_].due_time_sec <= current_sim_time_) {
+    const size_t event_index = demand_tape_tape_index_++;
+    const auto &event = demand_tape_.events[event_index];
+    if (event.agent_id >= agent_pool_.Size())
+      throw std::runtime_error("logical agent_id demand tape вне пула");
+    const bool was_empty = demand_tape_backlog_[event.agent_id].empty();
+    demand_tape_backlog_[event.agent_id].push_back(event_index);
+    if (was_empty) demand_tape_nonempty_agents_.push_back(event.agent_id);
+    ++demand_tape_due_events_;
+  }
+}
+
+void TrafficEngine::SpawnDemandEventForTest(uint32_t logical_agent) {
+  if (!deterministic_route_injection_for_test_)
+    throw std::logic_error("Детерминированный маршрутный seam не включён");
+  if (logical_agent >= demand_tape_backlog_.size() || demand_tape_backlog_[logical_agent].empty())
+    throw std::invalid_argument("Нет ожидающей due-записи для exact-раскрытия");
+  const size_t event_index = demand_tape_backlog_[logical_agent].front();
+  const auto &event = demand_tape_.events[event_index];
+  if (event.due_time_sec > current_sim_time_)
+    throw std::logic_error("Due-запись ещё не наступила по модельному времени");
+  const uint32_t id = logical_agent;
+  if (agent_pool_.IsActive(id) || waiting_admission_[id] || agent_pool_.is_waiting_route[id])
+    throw std::logic_error("Пересекающиеся поездки logical agent в exact tape");
+  if (agent_pool_.route_epoch[id] == std::numeric_limits<uint32_t>::max())
+    throw std::overflow_error("Исчерпаны эпохи маршрутов при exact replay");
+  if (id >= trip_epoch_.size()) trip_epoch_.resize(agent_pool_.Size(), 0);
+  if (trip_epoch_[id] == std::numeric_limits<uint32_t>::max())
+    throw std::overflow_error("Исчерпаны эпохи поездок при exact replay");
+  demand_tape_backlog_[logical_agent].pop_front();
+  if (demand_tape_pending_events_ > 0) --demand_tape_pending_events_;
+  ++trip_epoch_[id];
+  ++agent_pool_.route_epoch[id];
+  if (id >= trip_priority_meta_.size()) {
+    trip_priority_meta_.resize(static_cast<size_t>(id) + 1);
+  }
+  trip_priority_meta_[id] = {event.priority_rank, event.due_time_sec, event.demand_ordinal,
+                             trip_epoch_[id], true};
+  agent_pool_.current_edge[id] = event.waypoints.front();
+  agent_pool_.pos_meters[id] = 0.0f;
+  agent_pool_.velocity_mps[id] = 0.0f;
+  agent_pool_.route_progress_idx[id] = 0;
+  agent_pool_.total_waypoints[id] = static_cast<uint8_t>(event.waypoints.size());
+  agent_pool_.next_waypoint_idx[id] = 1;
+  for (size_t w = 0; w < event.waypoints.size(); ++w)
+    agent_pool_.waypoints[id][w] = event.waypoints[w];
+  agent_pool_.status[id] = data_provider::AgentStatus::INACTIVE;
+  agent_pool_.is_waiting_route[id] = 1;
+  agent_pool_.in_queue[id] = 0;
+  trip_request_sim_time_[id] = static_cast<float>(event.due_time_sec);
+  trip_requested_[id] = 1;
+  trip_finished_[id] = 0;
+  trip_started_[id] = 0;
+  ++requested_trips_;
+  ++demand_tape_dispatched_events_;
+}
+
+void TrafficEngine::InjectRouteForTest(
+    uint32_t id, std::span<const traffic::EdgeID> path,
+    std::span<const uint32_t> etas, std::span<const uint32_t> exits) {
+  if (!deterministic_route_injection_for_test_)
+    throw std::logic_error("Детерминированный маршрутный seam не включён");
+  if (id >= agent_pool_.Size()) throw std::out_of_range("Test route agent ID out of range");
+  InjectRouteResponseForTest(id, agent_pool_.route_epoch[id], path, etas, exits);
+}
+
+void TrafficEngine::InjectRouteResponseForTest(
+    uint32_t id, uint32_t epoch, std::span<const traffic::EdgeID> path,
+    std::span<const uint32_t> etas, std::span<const uint32_t> exits) {
+  if (!deterministic_route_injection_for_test_)
+    throw std::logic_error("Детерминированный маршрутный seam не включён");
+  if (id >= agent_pool_.Size() || epoch != agent_pool_.route_epoch[id] ||
+      agent_pool_.is_waiting_route[id] == 0 || trip_started_[id] ||
+      path.empty() || path.size() != etas.size() || path.size() != exits.size() ||
+      path.size() > std::numeric_limits<uint16_t>::max())
+    throw std::invalid_argument("Некорректный ответ маршрута для тестовой выдачи");
+  const auto &view = router_manager_.get_view();
+  const auto *attrs = router_manager_.get_edge_attributes_ptr();
+  const auto waypoint_count = agent_pool_.total_waypoints[id];
+  if (!attrs || waypoint_count < 2 || waypoint_count > agent_pool_.waypoints[id].size() ||
+      path.front() != agent_pool_.waypoints[id][0] ||
+      path.back() != agent_pool_.waypoints[id][waypoint_count - 1])
+    throw std::invalid_argument("Маршрут не соответствует исходному/целевому waypoint");
+  for (size_t i = 0; i < path.size(); ++i) {
+    if (path[i] >= live_edge_volumes_.size() || exits[i] < etas[i])
+      throw std::invalid_argument("Маршрут содержит неверное ребро или время");
+    if (i + 1 < path.size()) {
+      if (etas[i + 1] < exits[i])
+        throw std::invalid_argument("Времена маршрута не монотонны");
+      bool connected = false;
+      for (const auto edge : view.get_edges(path[i]))
+        if (edge.to == path[i + 1]) connected = true;
+      if (!connected)
+        throw std::invalid_argument("Маршрут не соответствует CSR");
+    }
+  }
+  // Common production acceptance/queue path: RouteArena + trip metrics + waiting admission.
+  route_arena_.UpdateRoute(id, path, etas, exits);
+  agent_pool_.is_waiting_route[id] = 0;
+  ++total_successful_routes_;
+  float free_flow = 0.0f;
+  for (const auto edge : path) free_flow += attrs[edge].t_free_base;
+  trip_free_flow_sec_[id] = std::max(0.1f, free_flow);
+  trip_planned_sec_[id] = std::max(trip_free_flow_sec_[id],
+      static_cast<float>(exits.back() - etas.front()));
+  agent_pool_.current_edge[id] = path.front();
+  agent_pool_.route_progress_idx[id] = 0;
+  agent_pool_.status[id] = data_provider::AgentStatus::INACTIVE;
+  agent_pool_.velocity_mps[id] = 0.0f;
+  waiting_admission_[id] = 1;
+  if (std::find(admission_queue_.begin(), admission_queue_.end(), id) == admission_queue_.end())
+    admission_queue_.push_back(id);
+}
+
+void TrafficEngine::DecideAdmissionForTest(std::span<const uint32_t> order) {
+  if (!deterministic_route_injection_for_test_)
+    throw std::logic_error("Детерминированный маршрутный seam не включён");
+  if (priority_merge_enabled_)
+    throw std::logic_error("DecideAdmissionForTest запрещён при включённом priority_merge_enabled");
+  test_admission_order_.assign(order.begin(), order.end());
+  test_admission_decision_active_ = true;
+  AdmitWaitingAgents();
+  test_admission_decision_active_ = false;
+  if (!test_admission_order_.empty()) {
+    for (const auto id : test_admission_order_)
+      if (std::find(admission_queue_.begin(), admission_queue_.end(), id) == admission_queue_.end())
+        admission_queue_.push_back(id);
+  }
+  test_admission_order_.clear();
+}
+
+bool TrafficEngine::AdmitOneForTest(uint32_t id) {
+  const std::array<uint32_t, 1> order{id};
+  const auto before = waiting_admission_.at(id);
+  DecideAdmissionForTest(order);
+  return before != 0 && waiting_admission_[id] == 0;
+}
+
+void TrafficEngine::DisableDeadlockMitigationForTest() {
+  test_deadlock_mitigation_disabled_ = true;
+}
+
+void TrafficEngine::DisableStrictCapReleaseForTest() {
+  test_strict_cap_release_disabled_ = true;
+}
+
+void TrafficEngine::DisableMprForTest() {
+  test_mpr_disabled_ = true;
+}
+
+void TrafficEngine::DisableRespawnForTest() {
+  diurnal_profile_enabled_.store(false);
+  test_mpr_disabled_ = true;
+  test_respawn_disabled_ = true;
+}
+
+void TrafficEngine::DecideBoundaryTransitionForTest(uint32_t id, bool transition_now) {
+  if (!deterministic_route_injection_for_test_)
+    throw std::logic_error("Детерминированный маршрутный seam не включён");
+  if (!transition_now) return;
+  if (id >= agent_pool_.Size() || !agent_pool_.IsPhysicalDriving(id))
+    throw std::invalid_argument("Boundary decision требует физически активного агента");
+  if (agent_pool_.pos_meters[id] + 1.0e-4f <
+      1.0f / agent_pool_.inv_edge_length_m[id])
+    throw std::invalid_argument("Boundary decision разрешён только на границе ребра");
+  agent_pool_.transition_queue.push_back(id);
+  const auto ctx = MakePhysicsContext(static_cast<uint32_t>(current_sim_time_));
+  if (kin_system_.ProcessTransitions(ctx) == data_provider::KinematicsSystem::kInvalidStrictTransition)
+    throw std::logic_error("Boundary transition отклонён строгим validator");
+}
+
+void TrafficEngine::RegisterRerouteRequests(std::span<RouteRequest> requests) {
+  for (auto& req : requests) {
+    const uint32_t id = req.agent_id;
+    if (priority_merge_enabled_ && id < trip_epoch_.size() &&
+        id < trip_priority_meta_.size() && trip_priority_meta_[id].valid) {
+      req.trip_epoch = trip_epoch_[id];
+      req.demand_ordinal = trip_priority_meta_[id].demand_ordinal;
+    }
+    req.snapshot_query_time_sec = current_sim_time_;
+    req.current_time_sec = static_cast<uint32_t>(current_sim_time_);
+    const auto* attrs = router_manager_.get_edge_attributes(req.snapshot_current_edge);
+    const double length = attrs ? attrs->length_m : 0.0;
+    const double velocity = req.snapshot_velocity_mps;
+    const double position = req.snapshot_position_m;
+    req.source_remaining_sec = std::numeric_limits<double>::quiet_NaN();
+    if (std::isfinite(length) && length > 0.0 && std::isfinite(position) && position >= 0.0 &&
+        std::isfinite(velocity) && velocity >= 0.0) {
+      const double remaining = std::max(0.0, length - position);
+      if (remaining == 0.0) req.source_remaining_sec = 0.0;
+      else if (velocity > 0.0) req.source_remaining_sec = remaining / velocity;
+      // Для стоящего агента прогноз — время свободного движения по остатку, не по целому сегменту.
+      else if (std::isfinite(attrs->t_free_base) && attrs->t_free_base > 0.0f)
+        req.source_remaining_sec = remaining / length * attrs->t_free_base;
+    }
+    auto& ctx = reroute_contexts_[id];
+    ctx.snapshot = req;
+    ctx.retry_pending = false;
+  }
+}
+
+void TrafficEngine::QueueRerouteRetry(uint32_t id, uint32_t epoch) {
+  agent_pool_.is_waiting_route[id] = 0;
+  const auto it = reroute_contexts_.find(id);
+  if (it == reroute_contexts_.end() || it->second.snapshot.epoch != epoch) return;
+  auto& ctx = it->second;
+  const auto now = static_cast<uint32_t>(current_sim_time_);
+  if (ctx.retries >= 2 || !agent_pool_.IsPhysicalDriving(id) ||
+      epoch == std::numeric_limits<uint32_t>::max() || now == std::numeric_limits<uint32_t>::max()) {
+    ++total_reroute_terminal_failures_;
+    suppress_mpr_[id] = 1;
+    suppressed_mpr_progress_[id] = agent_pool_.route_progress_idx[id];
+    reroute_contexts_.erase(it);
+    return;
+  }
+  ctx.next_retry_tick = now + 1;
+  ctx.retry_pending = true;
+  suppress_mpr_[id] = 1;
+  suppressed_mpr_progress_[id] = agent_pool_.route_progress_idx[id];
+}
+
+void TrafficEngine::CollectRerouteRetries(uint32_t tick, int& tokens) {
+  for (auto it = reroute_contexts_.begin(); it != reroute_contexts_.end();) {
+    const auto id = it->first;
+    auto& ctx = it->second;
+    ++it;
+    if (!ctx.retry_pending) continue;
+    suppress_mpr_[id] = 1;
+    suppressed_mpr_progress_[id] = agent_pool_.route_progress_idx[id];
+    if (tick < ctx.next_retry_tick) continue;
+    if (!agent_pool_.IsPhysicalDriving(id) || agent_pool_.route_epoch[id] != ctx.snapshot.epoch) {
+      ++total_reroute_terminal_failures_;
+      suppress_mpr_[id] = 0;
+      reroute_contexts_.erase(id);
+      continue;
+    }
+    if (tokens <= 0) continue;
+    auto req = decision_engine::MprEngine::Snapshot(agent_pool_, id, current_sim_time_,
+                                                  agent_pool_.route_epoch[id] + 1);
+    if (req.num_waypoints == 0) {
+      ++total_reroute_terminal_failures_;
+      reroute_contexts_.erase(id);
+      continue;
+    }
+    ++ctx.retries;
+    ++total_reroute_retries_;
+    --tokens;
+    agent_pool_.is_waiting_route[id] = 1;
+    agent_pool_.route_epoch[id] = req.epoch;
+    RegisterRerouteRequests(std::span(&req, 1));
+    mpr_requests_buffer_.push_back(req);
+  }
+}
+
+void TrafficEngine::ForceReroute(const std::vector<RouteRequest> &requests) {
+  if (!is_initialized_ || requests.empty())
+    return;
+  mpr_ep_->Send(requests);
+}
+
+void TrafficEngine::Stop() {
+  FinalizeDemandTapeRecording();
+  keep_running_ = false;
+  router_pool_.SetPaused(false);
+  // Диспетчер может ещё поставить задания в пул, поэтому сначала завершаем
+  // его, пока рабочие потоки пула живы; затем останавливаем сам пул.
+  if (router_worker_.joinable()) router_worker_.join();
+  router_pool_.Stop();
+}
+
+void TrafficEngine::StartRouterWorker() {
+  router_worker_ = std::thread([this]() {
+    router_start_time_ = std::chrono::steady_clock::now();
+    router_busy_time_us_ = 0;
+#ifdef __linux__
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    CPU_SET(TRAFFIC_DISPATCH_AFFINITY, &cpuset);
+    pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+#endif
+
+    std::vector<RouteRequest> req_batch;
+    std::vector<RouteResponse> res_batch;
+    uint32_t empty_polls = 0;
+
+    while (keep_running_) {
+      if (router_ep_->Receive(req_batch)) {
+        auto start_time = std::chrono::steady_clock::now();
+
+        // Preserve the earliest queue position but update the actual start
+        // position for duplicates
+        std::vector<RouteRequest> deduped_batch;
+        deduped_batch.reserve(req_batch.size());
+        std::unordered_map<uint32_t, size_t> agent_to_index;
+
+        for (const auto &req : req_batch) {
+          auto it = agent_to_index.find(req.agent_id);
+          if (it != agent_to_index.end()) {
+            deduped_batch[it->second] = req;
+          } else {
+            agent_to_index[req.agent_id] = deduped_batch.size();
+            deduped_batch.push_back(req);
+          }
+        }
+        req_batch = std::move(deduped_batch);
+
+        res_batch.resize(req_batch.size());
+        for (size_t i = 0; i < req_batch.size(); ++i) {
+          auto& response = res_batch[i];
+          response = RouteResponse{};
+          response.agent_id = req_batch[i].agent_id;
+          response.epoch = req_batch[i].epoch;
+          response.trip_epoch = req_batch[i].trip_epoch;
+          response.demand_ordinal = req_batch[i].demand_ordinal;
+          response.success = false;
+          bool accepted = false;
+          {
+            std::lock_guard<std::mutex> enqueue_lock(router_enqueue_mutex_);
+            if (!keep_running_.load(std::memory_order_acquire)) {
+              response.path_len = 0;
+              response.eta_len = 0;
+              continue;
+            }
+            accepted = router_pool_.Enqueue(
+                [this, &req = req_batch[i], &res = response]() {
+                  try {
+                    // Эпоху и состояние агента проверяет поток симуляции при приёме ответа.
+                    if (req.num_waypoints == 0 || req.num_waypoints > req.waypoints.size()) return;
+                    const bool partial = req.snapshot_current_edge != traffic::INVALID_NODE;
+                    if (partial && (req.snapshot_current_edge != req.waypoints[0] ||
+                                    !std::isfinite(req.source_remaining_sec) || req.source_remaining_sec < 0.0 ||
+                                    req.snapshot_edge_enter_time_sec > req.snapshot_query_time_sec)) return;
+                    const double query_time = partial ? req.snapshot_query_time_sec : req.current_time_sec;
+                    const double residual = partial ? req.source_remaining_sec : -1.0;
+
+                    std::vector<traffic::NodeID> wp_vec;
+                    wp_vec.reserve(req.num_waypoints);
+                    for (uint8_t w = 0; w < req.num_waypoints; ++w)
+                      wp_vec.push_back(req.waypoints[w]);
+
+                    auto result = [&]() {
+                      if constexpr (ROUTER_PROFILE_ENABLED) {
+                        const auto route_start = std::chrono::steady_clock::now();
+                        auto routed = router_manager_.Route<ROUTER_TRAFFIC_ENABLED,
+                            ROUTER_PROFILE_ENABLED>(wp_vec, query_time, residual);
+                        const auto route_end = std::chrono::steady_clock::now();
+                        const uint32_t route_us = static_cast<uint32_t>(
+                            std::chrono::duration_cast<std::chrono::microseconds>(
+                                route_end - route_start).count());
+                        route_time_sum_us_.fetch_add(route_us, std::memory_order_relaxed);
+                        route_time_count_.fetch_add(1, std::memory_order_relaxed);
+                        uint32_t current_max = route_time_max_us_.load(std::memory_order_relaxed);
+                        while (route_us > current_max &&
+                               !route_time_max_us_.compare_exchange_weak(
+                                   current_max, route_us, std::memory_order_relaxed)) {}
+                        return routed;
+                      }
+                      return router_manager_.Route<ROUTER_TRAFFIC_ENABLED,
+                          ROUTER_PROFILE_ENABLED>(wp_vec, query_time, residual);
+                    }();
+
+                    if (!result || !traffic::common::net::IsNodeInclusiveRouteAdmissible(
+                            result->path, req.waypoints[0],
+                            req.waypoints[req.num_waypoints - 1],
+                            router_manager_.num_edges(), result->etas.size(), true) ||
+                        result->exits.size() != result->path.size() ||
+                        !traffic::common::net::AreRouteTimesAdmissible(result->etas, result->exits)) return;
+
+                    res.path_len = static_cast<uint16_t>(result->path.size());
+                    res.eta_len = static_cast<uint16_t>(result->etas.size());
+                    res.exit_len = static_cast<uint16_t>(result->exits.size());
+                    for (size_t j = 0; j < res.path_len; ++j) {
+                      res.path[j] = result->path[j];
+                      res.edge_etas_sec[j] = partial && j == 0 ? req.snapshot_edge_enter_time_sec : result->etas[j];
+                      res.edge_exits_sec[j] = result->exits[j];
+                    }
+                    res.success = true;
+                    if constexpr (ROUTER_PROFILE_ENABLED) {
+                      res.visited_nodes_count = result->visited_nodes_count;
+                      res.route_cycles = result->route_cycles;
+                    }
+                  } catch (...) {
+                    res.success = false;
+                    res.path_len = 0;
+                    res.eta_len = 0;
+                    res.exit_len = 0;
+                    res.visited_nodes_count = 0;
+                    res.route_cycles = 0;
+                  }
+                },
+                [&response, agent_id = req_batch[i].agent_id,
+                 epoch = req_batch[i].epoch]() {
+                  response.agent_id = agent_id;
+                  response.epoch = epoch;
+                  response.success = false;
+                  response.path_len = 0;
+                  response.eta_len = 0;
+                  response.exit_len = 0;
+                  response.visited_nodes_count = 0;
+                  response.route_cycles = 0;
+                });
+          }
+          if (!accepted) {
+            response.success = false;
+            response.path_len = 0;
+            response.eta_len = 0;
+          }
+        }
+
+        std::chrono::steady_clock::time_point w_start;
+        if constexpr (ROUTER_PROFILE_ENABLED) {
+          w_start = std::chrono::steady_clock::now();
+        }
+
+        router_pool_.WaitForAll();
+
+        if constexpr (ROUTER_PROFILE_ENABLED) {
+          auto w_end = std::chrono::steady_clock::now();
+          uint64_t w_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                              w_end - w_start)
+                              .count();
+          router_wait_time_us_.fetch_add(w_us, std::memory_order_relaxed);
+        }
+
+        size_t added = req_batch.size();
+        routes_computed_.fetch_add(static_cast<uint32_t>(added),
+                                   std::memory_order_relaxed);
+
+        router_ep_->Send(res_batch);
+
+        auto end_time = std::chrono::steady_clock::now();
+        uint64_t elapsed_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(end_time -
+                                                                  start_time)
+                .count();
+        router_busy_time_us_.fetch_add(elapsed_us, std::memory_order_relaxed);
+
+        empty_polls = 0;
+      } else {
+        // Не жжем ядро, если запросов нет (Task: Optimization)
+        if (empty_polls < 4000) {
+          _mm_pause();
+          empty_polls++;
+        } else {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+      }
+    }
+  });
+}
+
+void TrafficEngine::HandleResponses() {
+  std::vector<RouteResponse> incoming_resps;
+  auto drain_precomputed = [&]() {
+    auto& buf = PrecomputedResponsesBuffer();
+    if (buf.empty()) return false;
+    incoming_resps.swap(buf);
+    return true;
+  };
+  while (drain_precomputed() || mpr_ep_->Receive(incoming_resps)) {
+    for (const auto &r : incoming_resps) {
+      if (r.agent_id >= num_agents_ ||
+          r.epoch != agent_pool_.route_epoch[r.agent_id] ||
+          agent_pool_.is_waiting_route[r.agent_id] == 0 ||
+          (priority_merge_enabled_ &&
+           (r.trip_epoch != trip_epoch_[r.agent_id] ||
+            r.agent_id >= trip_priority_meta_.size() ||
+            !trip_priority_meta_[r.agent_id].valid ||
+            r.demand_ordinal != trip_priority_meta_[r.agent_id].demand_ordinal))) {
+        ++total_stale_routes_;
+        if (r.agent_id < num_agents_ && trip_started_[r.agent_id])
+          ++total_stale_reroute_routes_;
+        else
+          ++total_stale_initial_routes_;
+        continue;
+      }
+
+      const uint32_t id = r.agent_id;
+      const bool initial = trip_started_[id] == 0;
+      const bool route_valid = r.success && r.path_len > 0 &&
+          r.path_len <= r.path.size() && r.eta_len == r.path_len && r.exit_len == r.path_len &&
+          traffic::common::net::AreRouteTimesAdmissible(
+              {r.edge_etas_sec.data(), r.path_len}, {r.edge_exits_sec.data(), r.path_len}) &&
+          agent_pool_.total_waypoints[id] > 0 &&
+          agent_pool_.total_waypoints[id] <= agent_pool_.waypoints[id].size() &&
+          (!initial || r.path[0] == agent_pool_.waypoints[id][0]) &&
+          r.path[r.path_len - 1] ==
+              agent_pool_.waypoints[id][agent_pool_.total_waypoints[id] - 1] &&
+          std::all_of(r.path.begin(), r.path.begin() + r.path_len,
+                      [this](traffic::EdgeID edge) { return edge < live_edge_volumes_.size(); });
+      if (!route_valid) {
+        ++total_failed_routes_;
+        if (initial) {
+          agent_pool_.is_waiting_route[id] = 0;
+          agent_pool_.status[id] = data_provider::AgentStatus::INACTIVE;
+        } else {
+          QueueRerouteRetry(id, r.epoch);
+        }
+        continue;
+      }
+
+      if (initial && !router_manager_.get_edge_attributes_ptr()) {
+        ++total_failed_routes_;
+        agent_pool_.is_waiting_route[id] = 0;
+        agent_pool_.status[id] = data_provider::AgentStatus::INACTIVE;
+        continue;
+      }
+
+      if (initial) {
+        route_arena_.UpdateRoute(id, {r.path.data(), r.path_len},
+            {r.edge_etas_sec.data(), r.path_len}, {r.edge_exits_sec.data(), r.path_len});
+      } else {
+        const auto it = reroute_contexts_.find(id);
+        const auto old_route = route_arena_.GetRoute(id);
+        const auto old_entries = route_arena_.GetEtas(id);
+        const auto old_exits = route_arena_.GetExits(id);
+        const size_t prefix = agent_pool_.route_progress_idx[id];
+        const auto& waypoints = agent_pool_.waypoints[id];
+        const size_t next_waypoint = agent_pool_.next_waypoint_idx[id];
+        const size_t waypoint_count = agent_pool_.total_waypoints[id];
+        bool compatible = false;
+        if (it != reroute_contexts_.end() && !it->second.retry_pending &&
+            agent_pool_.IsPhysicalDriving(id) && prefix < old_route.size() &&
+            prefix + r.path_len <= std::numeric_limits<uint16_t>::max() &&
+            next_waypoint <= waypoint_count) {
+          const auto& req = it->second.snapshot;
+          // На том же вхождении агент ещё не перешёл на следующее ребро,
+          // даже если уже достиг его границы. Сверяем точное время, не округлённый X из ответа.
+          const double predicted_source_exit = req.snapshot_query_time_sec + req.source_remaining_sec;
+          const bool forecast_is_current = traffic::physics::CanExportRouteTime(predicted_source_exit) &&
+              req.source_remaining_sec >= 0.0 && current_sim_time_ >= req.snapshot_query_time_sec &&
+              current_sim_time_ <= predicted_source_exit &&
+              r.edge_exits_sec[0] == traffic::physics::ExportRouteTime(predicted_source_exit);
+          compatible = forecast_is_current &&
+              req.epoch == r.epoch && req.snapshot_route_progress_idx == prefix &&
+              req.snapshot_next_waypoint_idx == next_waypoint &&
+              req.snapshot_current_edge == agent_pool_.current_edge[id] &&
+              req.snapshot_current_edge == old_route[prefix] && req.snapshot_current_edge == r.path[0] &&
+              req.snapshot_edge_enter_time_sec == agent_pool_.edge_enter_time_sec[id] &&
+              req.snapshot_edge_enter_time_sec == r.edge_etas_sec[0] &&
+              req.num_waypoints == 1 + waypoint_count - next_waypoint;
+          size_t path_pos = 0;
+          for (size_t w = 0; compatible && w < next_waypoint; ++w) {
+            while (path_pos <= prefix && old_route[path_pos] != waypoints[w]) ++path_pos;
+            compatible = path_pos <= prefix;
+          }
+          path_pos = 0;
+          for (size_t w = next_waypoint; compatible && w < waypoint_count; ++w) {
+            const auto expected = req.waypoints[1 + w - next_waypoint];
+            while (path_pos < r.path_len && r.path[path_pos] != expected) ++path_pos;
+            compatible = path_pos < r.path_len && expected == waypoints[w];
+          }
+        }
+        if (!compatible) {
+          ++total_discarded_routes_;
+          QueueRerouteRetry(id, r.epoch);
+          continue;
+        }
+        // Сохраняем индекс вхождения: исторический префикс остаётся в арене.
+        std::vector<traffic::EdgeID> path(old_route.begin(), old_route.begin() + prefix);
+        std::vector<uint32_t> entries(old_entries.begin(), old_entries.begin() + prefix);
+        std::vector<uint32_t> exits(old_exits.begin(), old_exits.begin() + prefix);
+        path.insert(path.end(), r.path.begin(), r.path.begin() + r.path_len);
+        entries.insert(entries.end(), r.edge_etas_sec.begin(), r.edge_etas_sec.begin() + r.path_len);
+        exits.insert(exits.end(), r.edge_exits_sec.begin(), r.edge_exits_sec.begin() + r.path_len);
+        if (prefix > 0 && exits[prefix - 1] > entries[prefix]) {
+          // Корректируем старый прогноз префикса до фактического въезда в стык;
+          // эти времена не являются измеренной историей проезда.
+          for (size_t p = 0; p < prefix; ++p) {
+            entries[p] = std::min(entries[p], entries[prefix]);
+            exits[p] = std::min(exits[p], entries[prefix]);
+          }
+        }
+        route_arena_.UpdateRoute(id, path, entries, exits);
+        reroute_contexts_.erase(it);
+        suppress_mpr_[id] = 0;
+      }
+      agent_pool_.is_waiting_route[id] = 0;
+      ++total_successful_routes_;
+
+      if constexpr (ROUTER_PROFILE_ENABLED) {
+        total_visited_nodes_.fetch_add(r.visited_nodes_count, std::memory_order_relaxed);
+        total_route_cycles_.fetch_add(r.route_cycles, std::memory_order_relaxed);
+        profiled_routes_count_.fetch_add(1, std::memory_order_relaxed);
+      }
+      if (initial) {
+        const auto *attrs = router_manager_.get_edge_attributes_ptr();
+        float free_flow = 0.0f;
+        for (size_t k = 0; k < r.path_len; ++k) {
+          free_flow += attrs[r.path[k]].t_free_base;
+        }
+        trip_free_flow_sec_[id] = std::max(0.1f, free_flow);
+        const float planned = static_cast<float>(r.edge_exits_sec[r.path_len - 1] - r.edge_etas_sec[0]);
+        trip_planned_sec_[id] = std::max(trip_free_flow_sec_[id], planned);
+        agent_pool_.current_edge[id] = r.path[0];
+        agent_pool_.route_progress_idx[id] = 0;
+        agent_pool_.status[id] = data_provider::AgentStatus::INACTIVE;
+        agent_pool_.velocity_mps[id] = 0.0f;
+        if (!waiting_admission_[id]) {
+          waiting_admission_[id] = 1;
+          admission_queue_.push_back(id);
+        }
+      } else {
+        reroute_count_.fetch_add(1, std::memory_order_relaxed);
+        if (telemetry_worker_)
+          telemetry_worker_->SendEvent(common::net::EventType::SPAWN, id, route_arena_.GetRoute(id));
+      }
+    }
+  }
+  if (!deterministic_route_injection_for_test_) {
+    test_admission_order_.clear();
+    AdmitWaitingAgents();
+  }
+}
+
+void TrafficEngine::AdmitWaitingAgents() {
+  if (admission_queue_.empty()) return;
+  static const uint32_t mfd_cap_v2 = []() {
+    const char* env = std::getenv("TRAFFIC_MFD_CAP");
+    if (!env) return 0U;
+    long v = std::strtol(env, nullptr, 10);
+    return v > 0 ? static_cast<uint32_t>(v) : 0U;
+  }();
+  static const int spawn_cong_v2 = []() {
+    const char* env = std::getenv("TRAFFIC_SPAWN_CONG_ROUTE");
+    return env ? std::atoi(env) : 0;
+  }();
+  if (strict_so_config_.strict_priority_round_v2 && (mfd_cap_v2 > 0 || spawn_cong_v2 > 0)) {
+    return;
+  }
+  const auto ctx = MakePhysicsContext(static_cast<uint32_t>(current_sim_time_));
+  StrictCapDetector::Snapshot strict;
+  if (ctx.strict_cap_enabled) {
+    strict = kin_system_.ValidateStrictState(ctx);
+    if (!strict.valid)
+      throw std::logic_error("Строгий CAP отклонил снимок перед внешним допуском");
+    for (const uint32_t id : admission_queue_) {
+      if (id >= agent_pool_.Size() || id >= waiting_admission_.size())
+        throw std::logic_error("Некорректный идентификатор во внешней очереди");
+      if (!waiting_admission_[id]) continue;
+      const auto route = route_arena_.GetRoute(id);
+      if (agent_pool_.status[id] != data_provider::AgentStatus::INACTIVE ||
+          route.empty() || route.front() >= ctx.edge_count)
+        throw std::logic_error("Некорректный маршрут или статус во внешней очереди");
+    }
+  }
+  if (test_admission_decision_active_) {
+    if (priority_merge_enabled_)
+      throw std::logic_error("test_admission_decision_active_ запрещён при priority_merge_enabled_");
+    std::vector<uint32_t> ordered;
+    ordered.reserve(test_admission_order_.size());
+    for (const auto id : test_admission_order_) {
+      if (std::find(admission_queue_.begin(), admission_queue_.end(), id) == admission_queue_.end())
+        throw std::invalid_argument("Test admission order references non-waiting agent");
+      if (std::find(ordered.begin(), ordered.end(), id) != ordered.end())
+        throw std::invalid_argument("Test admission order contains duplicate agent");
+      ordered.push_back(id);
+    }
+    std::vector<uint32_t> held;
+    for (const auto id : admission_queue_)
+      if (std::find(ordered.begin(), ordered.end(), id) == ordered.end()) held.push_back(id);
+    admission_queue_ = std::move(ordered);
+    test_admission_order_ = std::move(held);
+  } else if (priority_merge_enabled_) {
+    std::vector<uint64_t> seen_ordinals;
+    seen_ordinals.reserve(admission_queue_.size());
+    for (const uint32_t id : admission_queue_) {
+      if (id >= trip_priority_meta_.size() || !trip_priority_meta_[id].valid)
+        throw std::logic_error("Отсутствуют метаданные приоритета для заявки во внешней очереди");
+      const auto &meta = trip_priority_meta_[id];
+      if (!std::isfinite(meta.due_time_sec) || id >= trip_epoch_.size() || meta.epoch != trip_epoch_[id])
+        throw std::logic_error("Устаревший токен или некорректное due_time_sec во внешней очереди");
+      const uint64_t ord = meta.demand_ordinal;
+      if (std::find(seen_ordinals.begin(), seen_ordinals.end(), ord) != seen_ordinals.end())
+        throw std::logic_error("Дублирующийся demand_ordinal во внешней очереди");
+      seen_ordinals.push_back(ord);
+    }
+    std::sort(admission_queue_.begin(), admission_queue_.end());
+    std::vector<traffic::EdgeID> first_edges(admission_queue_.size(), data_provider::StrictFifoGeometry::kNone);
+    for (size_t i = 0; i < admission_queue_.size(); ++i) {
+      const auto route = route_arena_.GetRoute(admission_queue_[i]);
+      if (!route.empty()) first_edges[i] = route.front();
+    }
+    for (size_t i = 0; i < admission_queue_.size(); ++i) {
+      if (first_edges[i] == data_provider::StrictFifoGeometry::kNone) continue;
+      std::vector<size_t> conflict_indices;
+      for (size_t j = i; j < admission_queue_.size(); ++j) {
+        if (first_edges[j] == first_edges[i]) conflict_indices.push_back(j);
+      }
+      if (conflict_indices.size() >= 2) {
+        std::vector<uint32_t> conflict_ids;
+        conflict_ids.reserve(conflict_indices.size());
+        for (size_t idx : conflict_indices) conflict_ids.push_back(admission_queue_[idx]);
+        std::sort(conflict_ids.begin(), conflict_ids.end(), [&](uint32_t a, uint32_t b) {
+          const auto &ma = trip_priority_meta_[a];
+          const auto &mb = trip_priority_meta_[b];
+          if (ma.priority_rank != mb.priority_rank) return ma.priority_rank > mb.priority_rank;
+          if (ma.due_time_sec != mb.due_time_sec) return ma.due_time_sec < mb.due_time_sec;
+          if (ma.demand_ordinal != mb.demand_ordinal) return ma.demand_ordinal < mb.demand_ordinal;
+          return a < b;
+        });
+        for (size_t k = 0; k < conflict_indices.size(); ++k)
+          admission_queue_[conflict_indices[k]] = conflict_ids[k];
+      }
+      for (size_t idx : conflict_indices) first_edges[idx] = data_provider::StrictFifoGeometry::kNone;
+    }
+  } else {
+    std::sort(admission_queue_.begin(), admission_queue_.end());
+  }
+  static const uint32_t mfd_pi_target = []() {
+    const char* env = std::getenv("TRAFFIC_MFD_PI_TARGET");
+    if (!env) return 0U;
+    long v = std::strtol(env, nullptr, 10);
+    return v > 0 ? static_cast<uint32_t>(v) : 0U;
+  }();
+  uint32_t mfd_admit_budget = UINT32_MAX;
+  if (mfd_pi_target > 0) {
+    static double pi_integral = 0.0;
+    if (current_sim_time_ <= 1.0) pi_integral = 0.0;
+    const uint32_t active_now = ctx.active_agents ? static_cast<uint32_t>(ctx.active_agents->size()) : 0U;
+    const double err = static_cast<double>(mfd_pi_target) - static_cast<double>(active_now);
+    pi_integral = std::clamp(pi_integral + 0.05 * err, 0.0, static_cast<double>(mfd_pi_target));
+    const double u = 0.5 * err + pi_integral;
+    const uint32_t room = (active_now < mfd_pi_target) ? (mfd_pi_target - active_now) : 0U;
+    mfd_admit_budget = std::min(room, static_cast<uint32_t>(std::max(0.0, std::floor(u))));
+  }
+  uint32_t admitted_this_tick = 0;
+  size_t remaining = 0;
+  for (const uint32_t id : admission_queue_) {
+    if (!waiting_admission_[id]) continue;
+    if (admitted_this_tick >= mfd_admit_budget) {
+      admission_queue_[remaining++] = id;
+      continue;
+    }
+    const auto route = route_arena_.GetRoute(id);
+    if (route.empty() || route.front() >= live_edge_volumes_.size())
+      throw std::logic_error("Готовый агент без допустимого начального ребра: " + std::to_string(id));
+    const auto first_edge = route.front();
+    const auto *attrs = router_manager_.get_edge_attributes_ptr();
+    if (!attrs) {
+      waiting_admission_[id] = 0;
+      ++total_failed_routes_;
+      continue;
+    }
+    const uint32_t capacity = (first_edge < edge_gate_capacities_.size())
+        ? edge_gate_capacities_[first_edge]
+        : std::max(1u, router_manager_.get_edge_physical_capacity(first_edge));
+    if (live_edge_volumes_[first_edge] >= capacity ||
+        (ctx.strict_cap_enabled && !strict.geometry.CanEnter(
+            agent_pool_, first_edge, live_edge_volumes_[first_edge], capacity))) {
+      admission_queue_[remaining++] = id;
+      continue;
+    }
+
+    // ETA вычислялись от времени запроса. До допуска путь не бронировался.
+    const auto &span = route_arena_.agent_spans[id];
+    const uint32_t start_sec = static_cast<uint32_t>(current_sim_time_);
+    const uint32_t original_start = route_arena_.flat_etas_sec[span.offset];
+    const uint32_t shift = start_sec > original_start ? start_sec - original_start : 0;
+    route_arena_.ShiftTimes(id, shift);
+
+    trip_started_[id] = 1;
+    trip_spawn_sim_time_[id] = current_sim_time_;
+    waiting_admission_[id] = 0;
+    total_spawns_.fetch_add(1, std::memory_order_relaxed);
+    agent_pool_.current_edge[id] = first_edge;
+    agent_pool_.route_progress_idx[id] = 0;
+    agent_pool_.edge_enter_time_sec[id] = start_sec;
+    agent_pool_.pos_meters[id] = 0.0f;
+    agent_pool_.in_queue[id] = 0;
+    agent_pool_.spillback_start_time_sec[id] = 0;
+    agent_pool_.virtual_buffer_entry_time_sec[id] = 0;
+    agent_pool_.virtual_buffer_edges_count[id] = 0;
+
+    const float length = std::max(0.1f, edge_lengths_cache_.empty()
+        ? router_manager_.get_edge_length(first_edge) : edge_lengths_cache_[first_edge]);
+    agent_pool_.inv_edge_length_m[id] = 1.0f / length;
+    const float free_time = attrs[first_edge].t_free_base;
+    agent_pool_.velocity_mps[id] = length / std::max(0.001f, free_time);
+    ++live_edge_volumes_[first_edge];
+    max_live_volumes_[first_edge] = std::max(max_live_volumes_[first_edge], live_edge_volumes_[first_edge]);
+    agent_pool_.status[id] = data_provider::AgentStatus::ACTIVE_FREE_FLOW;
+    MarkAgentActive(id);
+    if (ctx.strict_cap_enabled) strict.geometry.Append(first_edge, id);
+    if (telemetry_worker_)
+      telemetry_worker_->SendEvent(common::net::EventType::SPAWN, id, route);
+  }
+  admission_queue_.resize(remaining);
+  if (test_admission_decision_active_ && !test_admission_order_.empty()) {
+    // IDs omitted by the current action remain eligible for a later tick.
+    for (const auto id : test_admission_order_) admission_queue_.push_back(id);
+    test_admission_order_.clear();
+  }
+}
+
+uint32_t TrafficEngine::GetActiveAgents() const {
+  uint32_t active = 0;
+  for (uint32_t i = 0; i < agent_pool_.status.size(); ++i) {
+    if (agent_pool_.IsActive(i))
+      active++;
+  }
+  return active;
+}
+
+TrafficEngine::AgentCounts TrafficEngine::GetAgentCounts() const {
+  AgentCounts c;
+  c.waiting_in_queue = GetWaitingInQueueAgents();
+
+  for (uint32_t i = 0; i < agent_pool_.status.size(); ++i) {
+    auto st = agent_pool_.status[i];
+    bool waiting_route = (agent_pool_.is_waiting_route[i] == 1);
+
+    if (st == data_provider::AgentStatus::VIRTUAL_BUFFER) {
+      // Виртуальный буфер — всегда отдельная категория, независимо от is_waiting_route.
+      c.virtual_buffer++;
+    } else if (i < waiting_admission_.size() && waiting_admission_[i]) {
+      c.waiting_admission++;
+    } else if (waiting_route) {
+      if (i >= trip_started_.size() || !trip_started_[i]) {
+        c.waiting_spawn++;
+      } else {
+        c.rerouting++;
+      }
+    } else {
+      if (st == data_provider::AgentStatus::ACTIVE_FREE_FLOW ||
+          st == data_provider::AgentStatus::ACTIVE_QUEUE ||
+          st == data_provider::AgentStatus::CAP_HOLD) {
+        c.driving++;
+      } else {
+        c.idle++;
+      }
+    }
+  }
+  return c;
+}
+
+std::string TrafficEngine::GetAgentDebugSample(uint32_t requested_count) const {
+  std::ostringstream json;
+  json << "{\"sim_time\":" << current_sim_time_ << ",\"agents\":[";
+
+  uint32_t total = static_cast<uint32_t>(agent_pool_.status.size());
+  if (total == 0) {
+    json << "]}";
+    return json.str();
+  }
+
+  // 1. Фильтруем строго по АКТИВНЫМ агентам, находящимся физически на дорогах или в буфере
+  std::vector<uint32_t> active_indices;
+  active_indices.reserve(total);
+  for (uint32_t i = 0; i < total; ++i) {
+    if (agent_pool_.IsDriving(i)) {
+      active_indices.push_back(i);
+    }
+  }
+
+  uint32_t n_active = static_cast<uint32_t>(active_indices.size());
+  uint32_t target_count = std::min(requested_count, n_active > 0 ? n_active : total);
+  if (target_count == 0) target_count = 200;
+
+  std::vector<uint32_t> sampled_indices;
+  sampled_indices.reserve(target_count);
+
+  if (n_active > 0) {
+    // Равномерный шаг строго по АКТИВНЫМ агентам на дорогах
+    uint32_t step = std::max(1u, n_active / target_count);
+    for (uint32_t i = 0; i < n_active && sampled_indices.size() < target_count; i += step) {
+      sampled_indices.push_back(active_indices[i]);
+    }
+    for (uint32_t i = 0; i < n_active && sampled_indices.size() < target_count; ++i) {
+      if (i % step != 0) {
+        sampled_indices.push_back(active_indices[i]);
+      }
+    }
+  } else {
+    uint32_t step = std::max(1u, total / target_count);
+    for (uint32_t i = 0; i < total && sampled_indices.size() < target_count; i += step) {
+      sampled_indices.push_back(i);
+    }
+  }
+
+  bool first = true;
+  uint32_t curr_sim_sec = static_cast<uint32_t>(current_sim_time_);
+
+  for (uint32_t idx : sampled_indices) {
+    if (!first) json << ",";
+    first = false;
+
+    const char* status_str = "INACTIVE";
+    switch (agent_pool_.status[idx]) {
+      case data_provider::AgentStatus::ACTIVE_FREE_FLOW: status_str = "ACTIVE_FREE_FLOW"; break;
+      case data_provider::AgentStatus::ACTIVE_QUEUE: status_str = "ACTIVE_QUEUE"; break;
+      case data_provider::AgentStatus::VIRTUAL_BUFFER: status_str = "VIRTUAL_BUFFER"; break;
+      default: status_str = "INACTIVE"; break;
+    }
+
+    uint32_t wait_time = 0;
+    if (agent_pool_.status[idx] == data_provider::AgentStatus::ACTIVE_QUEUE &&
+        curr_sim_sec >= agent_pool_.spillback_start_time_sec[idx]) {
+      wait_time = curr_sim_sec - agent_pool_.spillback_start_time_sec[idx];
+    }
+
+    uint32_t buffer_time = 0;
+    if (agent_pool_.status[idx] == data_provider::AgentStatus::VIRTUAL_BUFFER &&
+        curr_sim_sec >= agent_pool_.virtual_buffer_entry_time_sec[idx]) {
+      buffer_time = curr_sim_sec - agent_pool_.virtual_buffer_entry_time_sec[idx];
+    }
+
+    float trip_duration = (idx < trip_started_.size() && trip_started_[idx] && !trip_finished_[idx])
+                              ? (current_sim_time_ - trip_spawn_sim_time_[idx])
+                              : 0.0f;
+    if (trip_duration < 0.0f) trip_duration = 0.0f;
+
+    auto route = route_arena_.GetRoute(idx);
+    uint32_t route_total_edges = static_cast<uint32_t>(route.size());
+
+    json << "{"
+         << "\"id\":" << idx << ","
+         << "\"status\":\"" << status_str << "\","
+         << "\"edge\":" << agent_pool_.current_edge[idx] << ","
+         << "\"pos\":" << agent_pool_.pos_meters[idx] << ","
+         << "\"v\":" << agent_pool_.velocity_mps[idx] << ","
+         << "\"route_idx\":" << agent_pool_.route_progress_idx[idx] << ","
+         << "\"route_total\":" << route_total_edges << ","
+         << "\"trip_sec\":" << static_cast<uint32_t>(trip_duration) << ","
+         << "\"in_queue\":" << static_cast<uint32_t>(agent_pool_.in_queue[idx]) << ","
+         << "\"waiting_route\":" << static_cast<uint32_t>(agent_pool_.is_waiting_route[idx]) << ","
+         << "\"spillback_wait_sec\":" << wait_time << ","
+         << "\"buffer_in_sec\":" << buffer_time << ","
+         << "\"buffer_edges\":" << static_cast<uint32_t>(agent_pool_.virtual_buffer_edges_count[idx]) << ","
+         << "\"pop_type\":" << static_cast<uint32_t>(agent_pool_.population_type[idx])
+         << "}";
+  }
+
+  json << "]}";
+  return json.str();
+}
+
+uint32_t TrafficEngine::GetDrivingAgents() const {
+  uint32_t cnt = 0;
+  for (uint32_t i = 0; i < agent_pool_.status.size(); ++i) {
+    const auto status = agent_pool_.status[i];
+    if ((status == data_provider::AgentStatus::ACTIVE_FREE_FLOW ||
+         status == data_provider::AgentStatus::ACTIVE_QUEUE) &&
+        agent_pool_.is_waiting_route[i] == 0) {
+      cnt++;
+    }
+  }
+  return cnt;
+}
+
+uint32_t TrafficEngine::GetReroutingAgents() const {
+  uint32_t cnt = 0;
+  for (uint32_t i = 0; i < agent_pool_.status.size(); ++i) {
+    // Считаем перемаршрутизацию только для физически едущих агентов (не в виртуальном буфере).
+    if (agent_pool_.status[i] != data_provider::AgentStatus::VIRTUAL_BUFFER &&
+        agent_pool_.IsDriving(i) &&
+        agent_pool_.is_waiting_route[i] == 1 &&
+        i < trip_started_.size() && trip_started_[i]) {
+      cnt++;
+    }
+  }
+  return cnt;
+}
+
+uint32_t TrafficEngine::GetWaitingSpawnAgents() const {
+  uint32_t cnt = 0;
+  for (uint32_t i = 0; i < agent_pool_.status.size(); ++i) {
+    if (agent_pool_.is_waiting_route[i] == 1 &&
+        (i >= trip_started_.size() || !trip_started_[i])) {
+      cnt++;
+    }
+  }
+  return cnt;
+}
+
+uint32_t TrafficEngine::GetWaitingAdmissionAgents() const {
+  return static_cast<uint32_t>(admission_queue_.size());
+}
+
+uint32_t TrafficEngine::GetIdleAgents() const {
+  uint32_t cnt = 0;
+  for (uint32_t i = 0; i < agent_pool_.status.size(); ++i) {
+    if (agent_pool_.status[i] == data_provider::AgentStatus::INACTIVE &&
+        agent_pool_.is_waiting_route[i] == 0 &&
+        (i >= waiting_admission_.size() || !waiting_admission_[i])) {
+      cnt++;
+    }
+  }
+  return cnt;
+}
+
+uint32_t TrafficEngine::GetWaitingInQueueAgents() const {
+  if (!MakePhysicsContext(0).strict_cap_enabled)
+    return static_cast<uint32_t>(agent_pool_.spillback_wait_queue.size());
+  return static_cast<uint32_t>(std::count(agent_pool_.in_queue.begin(), agent_pool_.in_queue.end(), uint8_t{1}));
+}
+
+uint32_t TrafficEngine::GetVirtualBufferAgents() const {
+  uint32_t cnt = 0;
+  for (uint32_t i = 0; i < agent_pool_.status.size(); ++i) {
+    // Считаем ВСЕХ агентов в виртуальном буфере — в том числе тех, кто ждёт MPR ответа.
+    if (agent_pool_.status[i] == data_provider::AgentStatus::VIRTUAL_BUFFER) {
+      cnt++;
+    }
+  }
+  return cnt;
+}
+
+uint64_t TrafficEngine::GetUnfinishedTrips() const {
+  const uint64_t started = GetStartedTrips();
+  const uint64_t completed = static_cast<uint64_t>(total_completed_routes_);
+  return started > completed ? started - completed : 0;
+}
+
+double TrafficEngine::GetActiveTravelTimeSec() const {
+  double total = 0.0;
+  for (uint32_t i = 0; i < trip_spawn_sim_time_.size(); ++i) {
+    if (!trip_started_[i] || !trip_requested_[i] || trip_finished_[i]) {
+      continue;
+    }
+    const float elapsed = current_sim_time_ - trip_spawn_sim_time_[i];
+    if (elapsed > 0.0f) total += static_cast<double>(elapsed);
+  }
+  return total;
+}
+
+double TrafficEngine::GetDemandTimeSec() const {
+  double total = completed_demand_time_sec_;
+  for (size_t i = 0; i < trip_requested_.size(); ++i) {
+    if (trip_requested_[i] && !trip_finished_[i])
+      total += std::max(0.0f, current_sim_time_ - trip_request_sim_time_[i]);
+  }
+  if (demand_tape_replay_) {
+    for (const auto& queue : demand_tape_backlog_) {
+      for (const auto event_index : queue)
+        total += std::max(0.0, static_cast<double>(current_sim_time_) - demand_tape_.events[event_index].due_time_sec);
+    }
+  }
+  return total;
+}
+
+double TrafficEngine::GetExternalWaitTimeSec() const {
+  double total = completed_external_wait_sec_;
+  for (size_t i = 0; i < trip_requested_.size(); ++i) {
+    if (!trip_requested_[i] || trip_finished_[i]) continue;
+    const float end = trip_started_[i] ? trip_spawn_sim_time_[i] : current_sim_time_;
+    total += std::max(0.0f, end - trip_request_sim_time_[i]);
+  }
+  if (demand_tape_replay_) {
+    for (const auto& queue : demand_tape_backlog_) {
+      for (const auto event_index : queue)
+        total += std::max(0.0, static_cast<double>(current_sim_time_) - demand_tape_.events[event_index].due_time_sec);
+    }
+  }
+  return total;
+}
+
+float TrafficEngine::GetTrafficFlowPercent() const {
+  const size_t agent_count = agent_pool_.Size();
+  if (agent_count == 0) return 100.0f;
+
+  double total_v_ratio = 0.0;
+  uint32_t active_count = 0;
+
+  for (size_t i = 0; i < agent_count; ++i) {
+    if (agent_pool_.IsDriving(i)) {
+      active_count++;
+      float v_curr = agent_pool_.velocity_mps[i];
+      float inv_len = agent_pool_.inv_edge_length_m[i];
+      float edge_len = (inv_len > 0.0001f) ? (1.0f / inv_len) : 15.0f;
+      float v_free = edge_len / 1.0f;
+      if (v_free < 1.0f) v_free = 1.0f;
+      float ratio = (v_curr / v_free);
+      if (ratio > 1.0f) ratio = 1.0f;
+      total_v_ratio += ratio;
+    }
+  }
+
+  if (active_count == 0) return 100.0f;
+  return static_cast<float>((total_v_ratio / active_count) * 100.0);
+}
+
+bool TrafficEngine::StrictSoDetectWaitForCycle() const {
+  return StrictCapDetector::HasWaitForCycle(
+      agent_pool_, route_arena_,
+      std::span<const std::uint32_t>(live_edge_volumes_.data(), live_edge_volumes_.size()),
+      router_manager_.get_edge_attributes_ptr(), &router_manager_.get_view(),
+      strict_cap_hold_edge_, strict_cap_hold_occupancy_, agent_pool_.cap_hold_queue,
+      strict_cap_hold_capacity_, queue_edge_volumes_.get(), edge_lengths_cache_.data(),
+      strict_so_config_.single_fifo_ignore_lanes,
+      std::span<const uint32_t>(edge_gate_capacities_));
+}
+
+
+data_provider::PhysicsContext
+TrafficEngine::MakePhysicsContext(uint32_t time_sec) const noexcept {
+  data_provider::PhysicsContext ctx;
+  ctx.current_time_sec = time_sec;
+  ctx.asf = asf_;
+  ctx.edge_lengths_m =
+      edge_lengths_cache_.empty() ? nullptr : edge_lengths_cache_.data();
+  ctx.live_volumes = const_cast<uint32_t *>(live_edge_volumes_.data());
+  ctx.max_volumes = const_cast<uint32_t *>(max_live_volumes_.data());
+  ctx.queue_volumes = queue_edge_volumes_.get();
+  ctx.k_magic = router_manager_.get_kmagic_ptr();
+  ctx.edge_attributes = router_manager_.get_edge_attributes_ptr();
+
+  // Expose the static CSR weights (free-flow travel time per edge in seconds)
+  const auto &view = router_manager_.get_view();
+  ctx.static_weights = view.static_weights;
+  ctx.cap_hold_capacity = strict_cap_hold_capacity_;
+  ctx.cap_hold_edge_id = strict_cap_hold_edge_;
+  ctx.cap_hold_occupancy = &strict_cap_hold_occupancy_;
+  ctx.cap_trace_out = &strict_cap_trace_;
+  ctx.graph_view = &view;
+  ctx.edge_count = static_cast<uint32_t>(router_manager_.num_edges());
+  ctx.edge_gate_capacities = edge_gate_capacities_.empty() ? nullptr : edge_gate_capacities_.data();
+  ctx.edge_gate_capacities_count = edge_gate_capacities_.size();
+  ctx.single_fifo_ignore_lanes = strict_so_config_.single_fifo_ignore_lanes;
+
+  // Подсистема противодействия заторам и дедлокам
+  ctx.deadlock_mitigation_enabled = test_deadlock_mitigation_disabled_
+      ? false : hub_scenario_mgr_.GetDeadlockMitigationEnabled();
+  ctx.deadlock_mitigation_mode = hub_scenario_mgr_.GetDeadlockMitigationMode();
+  ctx.time_to_teleport_sec = hub_scenario_mgr_.GetTimeToTeleportSec();
+  ctx.min_virtual_speed_mps = hub_scenario_mgr_.GetMinVirtualSpeedMps();
+  ctx.meso_jam_threshold_pct = hub_scenario_mgr_.GetMesoJamThresholdPct();
+  ctx.teleported_jam_count_out = const_cast<uint64_t *>(&teleported_jam_count_);
+
+  // Strict CAP (по контракту μ): отдельный контур без timeout/teleport.
+  // Обнаружение цикла здесь, явный release ровно одной головы — в
+  // DeadlockMitigationSystem::ProcessStrictCap.
+  if (strict_so_config_.enabled &&
+      strict_so_config_.buffer_mode ==
+          router::compute::StrictSoConfig::BufferMode::kCap) {
+    ctx.strict_cap_enabled = true;
+    ctx.cap_heads_released_out = &strict_so_cap_heads_released_;
+    ctx.cap_returns_out = &strict_so_cap_returns_;
+    ctx.cap_hold_capacity = strict_cap_hold_capacity_;
+    ctx.cap_hold_edge_id = strict_cap_hold_edge_;
+    ctx.cap_hold_occupancy = &strict_cap_hold_occupancy_;
+    ctx.cap_trace_out = &strict_cap_trace_;
+    // Teleport-timeout полностью отключён в строгом CAP.
+    ctx.time_to_teleport_sec = 1e6f;
+  }
+
+  ctx.priority_merge_enabled = priority_merge_enabled_;
+  ctx.trip_priority_meta = trip_priority_meta_;
+  ctx.trip_epoch = trip_epoch_;
+
+  return ctx;
+}
+
+void TrafficEngine::PreflightPriorityState() const {
+  auto check_agent = [&](uint32_t id, auto& mark_ordinal) {
+    const bool needs_meta = agent_pool_.IsActive(id) ||
+                            (id < waiting_admission_.size() && waiting_admission_[id]) ||
+                            agent_pool_.is_waiting_route[id];
+    if (!needs_meta) return;
+    if (id >= trip_priority_meta_.size() || !trip_priority_meta_[id].valid ||
+        id >= trip_epoch_.size()) {
+      throw std::logic_error("Preflight: отсутствуют метаданные приоритета для активной/ожидающей поездки");
+    }
+    const auto &meta = trip_priority_meta_[id];
+    if (!std::isfinite(meta.due_time_sec) || meta.epoch != trip_epoch_[id]) {
+      throw std::logic_error("Preflight: устаревший trip_epoch или некорректное due_time_sec");
+    }
+    mark_ordinal(meta.demand_ordinal);
+  };
+
+  if (agent_pool_.Size() > 4096 && !active_agents_.empty()) {
+    static thread_local std::vector<uint32_t> ord_gen;
+    static thread_local uint32_t cur_ord_gen = 0;
+    ++cur_ord_gen;
+    if (cur_ord_gen == 0) { std::fill(ord_gen.begin(), ord_gen.end(), 0); cur_ord_gen = 1; }
+    auto mark_ord = [&](uint64_t ord) {
+      if (ord >= ord_gen.size()) ord_gen.resize(static_cast<size_t>(ord) + 4096, 0);
+      if (ord_gen[ord] == cur_ord_gen) {
+        throw std::logic_error("Preflight: дублирующийся demand_ordinal среди активных/ожидающих поездок");
+      }
+      ord_gen[ord] = cur_ord_gen;
+    };
+    for (const uint32_t id : active_agents_) check_agent(id, mark_ord);
+    for (const uint32_t id : admission_queue_) check_agent(id, mark_ord);
+  } else {
+    std::unordered_set<uint64_t> seen_ordinals;
+    auto mark_ord = [&](uint64_t ord) {
+      if (!seen_ordinals.insert(ord).second) {
+        throw std::logic_error("Preflight: дублирующийся demand_ordinal среди активных/ожидающих поездок");
+      }
+    };
+    for (uint32_t id = 0; id < agent_pool_.Size(); ++id) check_agent(id, mark_ord);
+  }
+}
+
+void TrafficEngine::EnablePriorityMergeForTest(bool enabled) {
+  priority_merge_enabled_ = enabled;
+}
+
+void TrafficEngine::SetTripPriorityMetaForTest(uint32_t id, uint32_t priority_rank,
+                                               double due_time_sec, uint64_t demand_ordinal,
+                                               uint32_t epoch) {
+  if (!std::isfinite(due_time_sec))
+    throw std::invalid_argument("Некорректное due_time_sec в SetTripPriorityMetaForTest");
+  if (id >= trip_priority_meta_.size()) {
+    trip_priority_meta_.resize(static_cast<size_t>(id) + 1);
+  }
+  trip_priority_meta_[id] = {priority_rank, due_time_sec, demand_ordinal, epoch, true};
+}
+
+void TrafficEngine::ApplySettings(float accel, float fps, float chaos) {
+  target_accel_.store(accel);
+  telemetry_fps_.store(fps);
+  chaos_factor_.store(chaos);
+
+  // Signal the Run() loop to reset its timing markers
+  settings_changed_ = true;
+}
+
+bool TrafficEngine::IsBPREnabled() const noexcept {
+  return ROUTER_TRAFFIC_ENABLED;
+}
+
+bool TrafficEngine::IsProfilingEnabled() const noexcept {
+  return ROUTER_PROFILE_ENABLED;
+}
+
+void TrafficEngine::RebuildActiveAgentsCache() {
+  const uint32_t n_agents = agent_pool_.Size();
+  active_agents_.clear();
+  active_agent_pos_.assign(n_agents, UINT32_MAX);
+  for (uint32_t id = 0; id < n_agents; ++id) {
+    const auto st = agent_pool_.status[id];
+    if (st == data_provider::AgentStatus::ACTIVE_FREE_FLOW ||
+        st == data_provider::AgentStatus::ACTIVE_QUEUE ||
+        st == data_provider::AgentStatus::CAP_HOLD) {
+      active_agent_pos_[id] = static_cast<uint32_t>(active_agents_.size());
+      active_agents_.push_back(id);
+    }
+  }
+}
+
+void TrafficEngine::MarkAgentActive(uint32_t id) noexcept {
+  if (id >= active_agent_pos_.size()) return;
+  if (active_agent_pos_[id] != UINT32_MAX) return;
+  active_agent_pos_[id] = static_cast<uint32_t>(active_agents_.size());
+  active_agents_.push_back(id);
+}
+
+void TrafficEngine::MarkAgentInactive(uint32_t id) noexcept {
+  if (id >= active_agent_pos_.size()) return;
+  const uint32_t pos = active_agent_pos_[id];
+  if (pos == UINT32_MAX) return;
+  const uint32_t last_id = active_agents_.back();
+  active_agents_[pos] = last_id;
+  active_agent_pos_[last_id] = pos;
+  active_agents_.pop_back();
+  active_agent_pos_[id] = UINT32_MAX;
+}
+
+std::atomic<uint64_t> g_scc_detected{0};
+std::vector<float> g_completed_trip_sec;
+double g_completed_tkin_sum = 0.0;
+uint64_t g_completed_tkin_cnt = 0;
+std::atomic<uint64_t> g_yield_success{0};
+std::atomic<uint64_t> g_enroute_detour{0};
+std::atomic<uint64_t> g_siphon_blocks{0};
+std::atomic<uint64_t> g_yield_no_free_exit{0};
+std::atomic<uint64_t> g_yield_no_merge{0};
+std::atomic<uint64_t> g_spawn_rerouted{0};
+
+void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx) {
+  auto t_step0 = std::chrono::steady_clock::now();
+  const uint32_t n_edges = ctx.edge_count;
+  const uint32_t n_agents = agent_pool_.Size();
+  if (active_agent_pos_.size() != n_agents) {
+    RebuildActiveAgentsCache();
+  }
+  // Общий флаг на весь подшаг (P1 -> release -> retry), не сбрасывается.
+  if (moved_gen_.size() < n_agents) moved_gen_.assign(n_agents, 0);
+  ++current_moved_gen_;
+  if (current_moved_gen_ == 0) {
+    std::fill(moved_gen_.begin(), moved_gen_.end(), 0);
+    current_moved_gen_ = 1;
+  }
+  const uint32_t mgen = current_moved_gen_;
+  struct MovedProxy {
+    std::vector<uint32_t>& gen;
+    uint32_t mgen;
+    struct Ref {
+      uint32_t& slot;
+      uint32_t mgen;
+      operator bool() const noexcept { return slot == mgen; }
+      Ref& operator=(uint8_t v) noexcept { slot = v ? mgen : 0; return *this; }
+    };
+    Ref operator[](uint32_t id) noexcept { return {gen[id], mgen}; }
+  } moved{moved_gen_, mgen};
+
+  // Работаем на месте с agent_pool_ без копирования 2.78M INACTIVE агентов.
+  // На случай исключения поддерживаем лёгкий откат только затронутых очередей/контекста.
+  data_provider::AgentPool &draft_pool = agent_pool_;
+  std::span<const uint32_t> draft_live(ctx.live_volumes, n_edges);
+  std::vector<uint32_t> draft_admission = admission_queue_;
+  auto &draft_waiting_adm = waiting_admission_;
+  auto &draft_trip_spawn_time = trip_spawn_sim_time_;
+  uint64_t draft_spawn_delta = 0;
+  uint32_t draft_hold_occ = strict_cap_hold_occupancy_;
+  bool draft_cycle_detected = ctx.strict_cap_cycle_detected;
+  std::vector<uint32_t> draft_completed;
+  if (ctx.completed_agents_out != nullptr) {
+    draft_completed = *ctx.completed_agents_out;
+  }
+
+  data_provider::PhysicsContext draft_ctx = ctx;
+  draft_ctx.cap_hold_occupancy = &draft_hold_occ;
+  draft_ctx.completed_agents_out = ctx.completed_agents_out ? &draft_completed : nullptr;
+
+  auto compute_state_hash = [&]() -> uint64_t {
+    return 0ULL;
+  };
+
+  auto has_csr_edge = [&](uint32_t u, uint32_t v) -> bool {
+    if (draft_ctx.graph_view == nullptr ||
+        draft_ctx.graph_view->row_ptr == nullptr || draft_ctx.graph_view->col_ind == nullptr ||
+        u >= draft_ctx.graph_view->row_count) {
+      return true;
+    }
+    const uint32_t beg = draft_ctx.graph_view->row_ptr[u];
+    const uint32_t end = draft_ctx.graph_view->row_ptr[u + 1];
+    for (uint32_t k = beg; k < end; ++k) {
+      if (draft_ctx.graph_view->col_ind[k] == v) return true;
+    }
+    return false;
+  };
+  std::vector<std::pair<uint32_t, uint32_t>> draft_finish_events;
+  auto run_p1_round = [&](bool is_retry) -> uint32_t {
+    // S0: pure-validate & frozen snapshot
+    const uint64_t s0_hash = compute_state_hash();
+    static thread_local std::vector<uint32_t> frozen_occ;
+    frozen_occ.assign(draft_ctx.live_volumes, draft_ctx.live_volumes + n_edges);
+    static thread_local std::vector<uint32_t> frozen_cap_buf;
+    if (frozen_cap_buf.size() != n_edges) {
+      frozen_cap_buf.resize(n_edges);
+      for (uint32_t e = 0; e < n_edges && e < edge_gate_capacities_.size(); ++e) {
+        frozen_cap_buf[e] = edge_gate_capacities_[e];
+      }
+    }
+    uint32_t* frozen_cap = frozen_cap_buf.data();
+
+    // Финиширующие головы (idx + 1 >= route.size())
+    std::vector<std::pair<uint32_t, uint32_t>> finishing_heads;
+    struct P1Cand {
+      uint32_t target = 0;
+      uint32_t agent = 0;
+      uint8_t kind = 0;  // 0=admit, 1=internal, 2=cap_return
+      uint32_t origin = 0;
+    };
+    for (uint32_t id : active_agents_) {
+      const auto st = draft_pool.status[id];
+      if (st == data_provider::AgentStatus::ACTIVE_FREE_FLOW ||
+          st == data_provider::AgentStatus::ACTIVE_QUEUE ||
+          st == data_provider::AgentStatus::CAP_HOLD) {
+        if (draft_pool.current_edge[id] >= n_edges || !std::isfinite(draft_pool.pos_meters[id])) {
+          throw std::logic_error("strict_priority_round_v2: invalid active agent edge or position before S0");
+        }
+      }
+    }
+    static thread_local std::vector<P1Cand> all_cands;
+    all_cands.clear();
+    std::vector<std::pair<uint32_t, uint32_t>> blocked_full_heads;
+    const data_provider::StrictFifoGeometry* s0_geom_ptr = nullptr;
+    data_provider::StrictFifoGeometry s0_geom_fallback;
+    if (draft_ctx.strict_cap_enabled) {
+      const auto& s0_snap = StrictCapDetector::ValidateCapSnapshot(
+          draft_pool, route_arena_, draft_live, draft_ctx.edge_attributes, draft_ctx.graph_view,
+          draft_ctx.cap_hold_edge_id, draft_hold_occ, draft_pool.cap_hold_queue,
+          draft_ctx.cap_hold_capacity, draft_ctx.queue_volumes,
+          draft_ctx.edge_lengths_m, draft_ctx.single_fifo_ignore_lanes,
+          edge_gate_capacities_, active_agents_);
+      if (!s0_snap.valid) {
+        throw std::logic_error("strict_priority_round_v2: invalid S0 CAP snapshot");
+      }
+      s0_geom_ptr = &s0_snap.geometry;
+    } else {
+      if (!s0_geom_fallback.Build(draft_pool, n_edges, active_agents_)) {
+        throw std::logic_error("strict_priority_round_v2: invalid S0 geometry");
+      }
+      s0_geom_ptr = &s0_geom_fallback;
+    }
+    const auto& s0_geom = *s0_geom_ptr;
+    const_cast<data_provider::StrictFifoGeometry&>(s0_geom).edge_attrs_ = draft_ctx.edge_attributes;
+    auto can_enter = [&](uint32_t e, uint32_t departing_id) -> bool {
+      return e < n_edges && frozen_occ[e] < frozen_cap[e] &&
+             s0_geom.CanEnter(draft_pool, e, frozen_occ[e], frozen_cap[e], departing_id);
+    };
+
+    static const bool siphon_shield_enabled = []() {
+      const char* env = std::getenv("TRAFFIC_SIPHON_SHIELD");
+      return env && std::string(env) == "1";
+    }();
+    auto would_close_occupied_cycle = [&](uint32_t orig, uint32_t dst) -> bool {
+      if (!siphon_shield_enabled || dst >= n_edges || frozen_occ[dst] + 1 != frozen_cap[dst]) {
+        return false;
+      }
+      static thread_local std::vector<uint32_t> siphon_vis;
+      static thread_local uint32_t cur_siphon_stamp = 0;
+      static thread_local std::vector<uint32_t> bfs_q;
+      if (siphon_vis.size() < n_edges) siphon_vis.assign(n_edges, 0);
+      ++cur_siphon_stamp;
+      if (cur_siphon_stamp == 0) {
+        std::fill(siphon_vis.begin(), siphon_vis.end(), 0);
+        cur_siphon_stamp = 1;
+      }
+      bfs_q.clear();
+      siphon_vis[dst] = cur_siphon_stamp;
+      bfs_q.push_back(dst);
+      for (size_t qi = 0; qi < bfs_q.size() && qi < 2048; ++qi) {
+        const uint32_t u = bfs_q[qi];
+        const uint32_t hid = s0_geom.head[u];
+        if (hid == data_provider::StrictFifoGeometry::kNone || hid >= n_agents) continue;
+        const auto h_route = route_arena_.GetRoute(hid);
+        const uint32_t h_prog = draft_pool.route_progress_idx[hid];
+        if (h_prog + 1 >= h_route.size()) continue;
+        const uint32_t next_e = h_route[h_prog + 1];
+        if (next_e == orig) return true;
+        if (next_e < n_edges && siphon_vis[next_e] != cur_siphon_stamp &&
+            frozen_occ[next_e] >= frozen_cap[next_e]) {
+          siphon_vis[next_e] = cur_siphon_stamp;
+          bfs_q.push_back(next_e);
+        }
+      }
+      return false;
+    };
+
+    // 1. Internal candidates & finishing heads
+    if (!is_retry) {
+      if (draft_ctx.strict_cap_enabled) {
+        static thread_local std::vector<uint32_t> seen_tq_gen;
+        static thread_local uint32_t cur_tq_gen = 0;
+        if (seen_tq_gen.size() != n_agents) seen_tq_gen.assign(n_agents, 0);
+        ++cur_tq_gen;
+        uint32_t prev_orig = 0;
+        bool has_prev_orig = false;
+        for (const uint32_t id : draft_pool.transition_queue) {
+          if (id >= n_agents || seen_tq_gen[id] == cur_tq_gen) {
+            throw std::logic_error("strict_priority_round_v2: invalid or duplicate agent_id in transition_queue");
+          }
+          seen_tq_gen[id] = cur_tq_gen;
+          const auto st = draft_pool.status[id];
+          if (st != data_provider::AgentStatus::ACTIVE_FREE_FLOW &&
+              st != data_provider::AgentStatus::ACTIVE_QUEUE) {
+            throw std::logic_error("strict_priority_round_v2: invalid status in transition_queue");
+          }
+          const uint32_t orig = draft_pool.current_edge[id];
+          if (orig >= n_edges || s0_geom.head[orig] != id) {
+            throw std::logic_error("strict_priority_round_v2: transition_queue agent is not physical head");
+          }
+          if (has_prev_orig && orig <= prev_orig) {
+            throw std::logic_error("strict_priority_round_v2: transition_queue not strictly ordered by origin edge");
+          }
+          prev_orig = orig;
+          has_prev_orig = true;
+          const float elen = draft_ctx.edge_lengths_m && draft_ctx.edge_lengths_m[orig] > 0.0f ? draft_ctx.edge_lengths_m[orig] : 0.0f;
+          if (elen <= 0.0f || !std::isfinite(draft_pool.pos_meters[id]) || draft_pool.pos_meters[id] + 1e-4f < elen) {
+            throw std::logic_error("strict_priority_round_v2: transition_queue agent not at edge boundary");
+          }
+          const auto route = route_arena_.GetRoute(id);
+          const uint16_t ridx = draft_pool.route_progress_idx[id];
+          if (ridx >= route.size() || route[ridx] != orig) {
+            throw std::logic_error("strict_priority_round_v2: invalid route_progress_idx or route[idx]!=orig in transition_queue");
+          }
+        }
+      }
+      for (const uint32_t id : draft_pool.transition_queue) {
+        if (id >= n_agents) {
+          throw std::logic_error("strict_priority_round_v2: invalid agent_id in transition_queue");
+        }
+        if (moved[id]) continue;
+        const auto st = draft_pool.status[id];
+        if (st != data_provider::AgentStatus::ACTIVE_FREE_FLOW &&
+            st != data_provider::AgentStatus::ACTIVE_QUEUE) continue;
+        const uint32_t orig = draft_pool.current_edge[id];
+        if (orig >= n_edges) continue;
+        const auto route = route_arena_.GetRoute(id);
+        const uint16_t idx = draft_pool.route_progress_idx[id];
+        if (idx + 1 >= route.size()) {
+          finishing_heads.push_back({id, orig});
+          continue;
+        }
+        if (draft_ctx.lane_credit && orig < draft_ctx.edge_count &&
+            draft_ctx.lane_credit[orig] < 1.0) {
+          continue;
+        }
+        const uint32_t dst = route[idx + 1];
+        if (!can_enter(dst, id)) {
+          if (draft_ctx.strict_cap_enabled && dst != orig && dst < n_edges &&
+              draft_ctx.edge_gate_capacities != nullptr &&
+              !s0_geom.CanEnter(draft_pool, dst, draft_live[dst], draft_ctx.edge_gate_capacities[dst], id) &&
+              draft_live[dst] >= draft_ctx.edge_gate_capacities[dst]) {
+            blocked_full_heads.push_back({id, orig});
+          }
+          continue;
+        }
+        if (would_close_occupied_cycle(orig, dst)) {
+          ++g_siphon_blocks;
+          continue;
+        }
+        all_cands.push_back({dst, id, 1, orig});
+      }
+    } else {
+      for (const uint32_t id : draft_pool.spillback_wait_queue) {
+        if (id >= n_agents || moved[id]) continue;
+        if (id >= draft_pool.spillback_wait_position.size() ||
+            draft_pool.spillback_wait_position[id] == UINT32_MAX) {
+          continue;
+        }
+        if (draft_pool.status[id] != data_provider::AgentStatus::ACTIVE_QUEUE ||
+            draft_pool.in_queue[id] == 0) {
+          continue;
+        }
+        const uint32_t orig = draft_pool.current_edge[id];
+        if (orig >= n_edges) continue;
+        const float elen = (draft_ctx.edge_lengths_m && draft_ctx.edge_lengths_m[orig] > 0.0f)
+                               ? draft_ctx.edge_lengths_m[orig]
+                               : 10.0f;
+        if (draft_pool.pos_meters[id] + 1e-4f < elen) continue;
+        const auto route = route_arena_.GetRoute(id);
+        const uint16_t idx = draft_pool.route_progress_idx[id];
+        if (idx + 1 >= route.size()) {
+          finishing_heads.push_back({id, orig});
+          continue;
+        }
+        if (draft_ctx.lane_credit && orig < draft_ctx.edge_count &&
+            draft_ctx.lane_credit[orig] < 1.0) {
+          continue;
+        }
+        const uint32_t dst = route[idx + 1];
+        if (!can_enter(dst, id)) continue;
+        if (would_close_occupied_cycle(orig, dst)) {
+          ++g_siphon_blocks;
+          continue;
+        }
+        all_cands.push_back({dst, id, 1, orig});
+      }
+    }
+
+    // 2. CAP-return candidate (FIFO-head CAP_HOLD + physical boundary + AllowsReturnByOccupancy)
+    if (!draft_pool.cap_hold_queue.empty()) {
+      const uint32_t id = draft_pool.cap_hold_queue.front();
+      const uint32_t hold_edge = draft_ctx.cap_hold_edge_id;
+      const float hlen = (hold_edge < n_edges && draft_ctx.edge_lengths_m != nullptr)
+                             ? draft_ctx.edge_lengths_m[hold_edge]
+                             : 0.0f;
+      if (id < n_agents && !moved[id] && hold_edge < n_edges &&
+          draft_pool.status[id] == data_provider::AgentStatus::CAP_HOLD &&
+          s0_geom.head[hold_edge] == id &&
+          hlen > 0.0f && std::isfinite(draft_pool.pos_meters[id]) &&
+          draft_pool.pos_meters[id] + 1e-4f >= hlen) {
+        const auto route = route_arena_.GetRoute(id);
+        const uint16_t idx = draft_pool.route_progress_idx[id];
+        if (idx + 1 < route.size()) {
+          const uint32_t dst = route[idx + 1];
+          if (has_csr_edge(hold_edge, dst) && can_enter(dst, id) &&
+              traffic::router::compute::CapBufferPolicy::AllowsReturnByOccupancy(
+                  frozen_occ[dst], frozen_cap[dst])) {
+            all_cands.push_back({dst, id, 2, hold_edge});
+          }
+        }
+      }
+    }
+
+    static const uint32_t mfd_cap_v2 = []() {
+      const char* env = std::getenv("TRAFFIC_MFD_CAP");
+      if (!env) return 0U;
+      long v = std::strtol(env, nullptr, 10);
+      return v > 0 ? static_cast<uint32_t>(v) : 0U;
+    }();
+
+    // 3. External FIFO heads: один frozen pass по draft_admission, первый на каждый dst
+    if (mfd_cap_v2 == 0 || active_agents_.size() < mfd_cap_v2) {
+      static thread_local std::vector<uint32_t> seen_ext_dst_gen;
+      static thread_local uint32_t cur_ext_dst_gen = 0;
+      if (seen_ext_dst_gen.size() != n_edges) seen_ext_dst_gen.assign(n_edges, 0);
+      ++cur_ext_dst_gen;
+      for (const uint32_t id : draft_admission) {
+        if (id >= n_agents || moved[id]) continue;
+        if (id >= draft_waiting_adm.size() || !draft_waiting_adm[id]) continue;
+        if (id < trip_epoch_.size() && id < trip_priority_meta_.size() &&
+            trip_priority_meta_[id].valid &&
+            trip_priority_meta_[id].epoch != trip_epoch_[id]) continue;
+        const auto route = route_arena_.GetRoute(id);
+        if (route.empty()) continue;
+        const uint32_t dst = route[0];
+        if (dst >= n_edges || seen_ext_dst_gen[dst] == cur_ext_dst_gen) continue;
+        seen_ext_dst_gen[dst] = cur_ext_dst_gen;
+        if (!can_enter(dst, UINT32_MAX)) continue;
+        all_cands.push_back({dst, id, 0, UINT32_MAX});
+      }
+    }
+
+    auto better = [&](const P1Cand &a, const P1Cand &b) -> bool {
+      const bool va = a.agent < trip_priority_meta_.size() && trip_priority_meta_[a.agent].valid;
+      const bool vb = b.agent < trip_priority_meta_.size() && trip_priority_meta_[b.agent].valid;
+      if (va && vb) {
+        const auto &ma = trip_priority_meta_[a.agent];
+        const auto &mb = trip_priority_meta_[b.agent];
+        if (ma.priority_rank != mb.priority_rank) return ma.priority_rank > mb.priority_rank;
+        if (ma.due_time_sec != mb.due_time_sec) return ma.due_time_sec < mb.due_time_sec;
+        if (ma.demand_ordinal != mb.demand_ordinal) return ma.demand_ordinal < mb.demand_ordinal;
+      }
+      return a.agent < b.agent;
+    };
+
+    // ValidateShadowAndCommit: pure validation + preallocation до первой live-мутации
+    for (const auto &[fid, forig] : finishing_heads) {
+      if (forig >= n_edges || s0_geom.head[forig] != fid) {
+        throw std::logic_error("strict_priority_round_v2: finish agent is not geometry head");
+      }
+    }
+
+    struct CommitItem {
+      P1Cand cand;
+      float entry_speed = 0.0f;
+      float inv_len = 0.01f;
+    };
+    std::vector<CommitItem> commit_items;
+    uint32_t ext_admitted_this_round = 0;
+    commit_items.reserve(n_edges);
+    static thread_local std::vector<uint32_t> remove_adm_gen;
+    static thread_local uint32_t cur_remove_adm_gen = 0;
+    if (remove_adm_gen.size() < n_agents) remove_adm_gen.assign(n_agents, 0);
+    ++cur_remove_adm_gen;
+    static thread_local std::vector<uint32_t> remove_hold_gen;
+    static thread_local uint32_t cur_remove_hold_gen = 0;
+    if (remove_hold_gen.size() < n_agents) remove_hold_gen.assign(n_agents, 0);
+    ++cur_remove_hold_gen;
+
+    std::sort(all_cands.begin(), all_cands.end(), [&](const P1Cand &a, const P1Cand &b) {
+      if (a.target != b.target) return a.target < b.target;
+      return better(a, b);
+    });
+    uint32_t last_committed_target = UINT32_MAX;
+    for (size_t ci = 0; ci < all_cands.size(); ++ci) {
+      if (all_cands[ci].target == last_committed_target) continue;
+      const P1Cand winner = all_cands[ci];
+      const uint32_t dst = winner.target;
+      if (winner.kind == 1) {
+        if (winner.origin >= n_edges || s0_geom.head[winner.origin] != winner.agent) {
+          throw std::logic_error("strict_priority_round_v2: internal winner is not geometry head");
+        }
+      } else if (winner.kind == 2) {
+        if (draft_pool.cap_hold_queue.empty() || draft_pool.cap_hold_queue.front() != winner.agent) {
+          throw std::logic_error("strict_priority_round_v2: cap_return winner is not hold head");
+        }
+        remove_hold_gen[winner.agent] = cur_remove_hold_gen;
+      } else {
+        if (winner.agent >= draft_waiting_adm.size() || !draft_waiting_adm[winner.agent]) {
+          throw std::logic_error("strict_priority_round_v2: external winner not waiting_admission");
+        }
+        if (mfd_cap_v2 > 0 && active_agents_.size() + ext_admitted_this_round >= mfd_cap_v2) {
+          continue;
+        }
+        ++ext_admitted_this_round;
+        remove_adm_gen[winner.agent] = cur_remove_adm_gen;
+      }
+      last_committed_target = dst;
+      const float dlen = draft_ctx.edge_lengths_m && draft_ctx.edge_lengths_m[dst] > 0.0f ? draft_ctx.edge_lengths_m[dst] : 100.0f;
+      const float espeed = data_provider::ComputeEdgeEntrySpeed(dst, draft_ctx, dlen);
+      commit_items.push_back({winner, espeed, 1.0f / dlen});
+    }
+
+    // Проверка уникальности агента между finishing_heads и commit_items до первой live-мутации
+    static thread_local std::vector<uint32_t> planned_agent_gen;
+    static thread_local uint32_t cur_planned_gen = 0;
+    if (planned_agent_gen.size() < n_agents) planned_agent_gen.assign(n_agents, 0);
+    ++cur_planned_gen;
+    for (const auto &[fid, forig] : finishing_heads) {
+      if (fid >= n_agents || planned_agent_gen[fid] == cur_planned_gen) {
+        throw std::logic_error("strict_priority_round_v2: duplicate finishing agent");
+      }
+      planned_agent_gen[fid] = cur_planned_gen;
+    }
+    for (const auto &ci : commit_items) {
+      if (ci.cand.agent >= n_agents || planned_agent_gen[ci.cand.agent] == cur_planned_gen) {
+        throw std::logic_error("strict_priority_round_v2: duplicate commit agent");
+      }
+      planned_agent_gen[ci.cand.agent] = cur_planned_gen;
+    }
+
+    // Все аллокации очередей выполняются до первой live-мутации
+    std::vector<uint32_t> next_admission_queue;
+    next_admission_queue.reserve(draft_admission.size());
+    for (const uint32_t id : draft_admission) {
+      if (id < n_agents && remove_adm_gen[id] != cur_remove_adm_gen) next_admission_queue.push_back(id);
+    }
+    std::vector<uint32_t> next_cap_hold_queue;
+    next_cap_hold_queue.reserve(draft_pool.cap_hold_queue.size());
+    for (const uint32_t id : draft_pool.cap_hold_queue) {
+      if (id < n_agents && remove_hold_gen[id] != cur_remove_hold_gen) next_cap_hold_queue.push_back(id);
+    }
+    if (draft_ctx.completed_agents_out) {
+      draft_ctx.completed_agents_out->reserve(draft_ctx.completed_agents_out->size() + finishing_heads.size());
+    }
+
+    if (compute_state_hash() != s0_hash) {
+      throw std::logic_error("strict_priority_round_v2: stale state hash before commit");
+    }
+
+    // --- ТОЧКА НЕВОЗВРАТА: только небросающие live-записи ---
+    draft_pool.transition_queue.clear();
+    draft_admission.swap(next_admission_queue);
+    draft_pool.cap_hold_queue.swap(next_cap_hold_queue);
+
+    for (const auto &[fid, forig] : finishing_heads) {
+      moved[fid] = 1;
+      (void)draft_pool.RemoveSpillbackWait(fid);
+      if (draft_pool.in_queue[fid] != 0) {
+        draft_pool.in_queue[fid] = 0;
+        if (draft_ctx.queue_volumes && draft_ctx.queue_volumes[forig] > 0) draft_ctx.queue_volumes[forig] -= 1;
+      }
+      if (draft_ctx.live_volumes[forig] > 0) draft_ctx.live_volumes[forig] -= 1;
+      draft_pool.status[fid] = data_provider::AgentStatus::INACTIVE;
+      MarkAgentInactive(fid);
+      route_arena_.ReleaseRoute(fid);
+      if (draft_ctx.completed_agents_out) draft_ctx.completed_agents_out->push_back(fid);
+      draft_finish_events.push_back({fid, forig});
+    }
+
+    uint32_t commits = 0;
+    for (const auto &item : commit_items) {
+      const P1Cand &winner = item.cand;
+      const uint32_t dst = winner.target;
+      moved[winner.agent] = 1;
+      ++commits;
+      if (winner.kind == 0) {
+        draft_pool.status[winner.agent] = data_provider::AgentStatus::ACTIVE_FREE_FLOW;
+        MarkAgentActive(winner.agent);
+        const uint32_t orig_e = draft_pool.current_edge[winner.agent];
+        if (draft_ctx.lane_credit && orig_e < draft_ctx.edge_count) {
+          draft_ctx.lane_credit[orig_e] -= 1.0;
+        }
+        draft_pool.current_edge[winner.agent] = dst;
+        draft_pool.pos_meters[winner.agent] = 0.0f;
+        draft_pool.velocity_mps[winner.agent] = item.entry_speed;
+        draft_pool.route_progress_idx[winner.agent] = 0;
+        draft_pool.is_waiting_route[winner.agent] = 0;
+        draft_pool.edge_enter_time_sec[winner.agent] = draft_ctx.current_time_sec;
+        draft_pool.inv_edge_length_m[winner.agent] = item.inv_len;
+        draft_ctx.live_volumes[dst] += 1;
+        draft_waiting_adm[winner.agent] = 0;
+        if (winner.agent < draft_trip_spawn_time.size()) {
+          draft_trip_spawn_time[winner.agent] = current_sim_time_;
+        }
+        draft_spawn_delta += 1;
+        static const int spawn_cong_v4 = []() {
+          const char* env = std::getenv("TRAFFIC_SPAWN_CONG_ROUTE");
+          return env ? std::atoi(env) : 0;
+        }();
+        if (spawn_cong_v4 == 2 && draft_ctx.graph_view != nullptr) {
+          const auto route = route_arena_.GetRoute(winner.agent);
+          size_t first_cong_ri = route.size(), last_cong_ri = 0;
+          for (size_t ri = 1; ri < route.size(); ++ri) {
+            const uint32_t re = route[ri];
+            if (re < n_edges) {
+              const uint32_t cap_re = (re < edge_gate_capacities_.size()) ? std::max(1U, edge_gate_capacities_[re]) : 1U;
+              if (draft_ctx.live_volumes[re] * 3 >= cap_re) {
+                if (first_cong_ri == route.size()) first_cong_ri = ri;
+                if (ri <= first_cong_ri + 25) last_cong_ri = ri;
+              }
+            }
+          }
+          if (first_cong_ri < route.size() && route.size() >= 3) {
+            const size_t target_after_cong = std::min(route.size() - 1, std::max(first_cong_ri + 1, last_cong_ri + 1));
+            static thread_local std::vector<uint32_t> sc_t_stamp, sc_v_stamp, sc_t_idx, sc_par;
+            static thread_local std::vector<float> sc_dist;
+            static thread_local uint32_t sc_cur = 0;
+            if (sc_t_stamp.size() < n_edges) {
+              sc_t_stamp.assign(n_edges, 0); sc_v_stamp.assign(n_edges, 0);
+              sc_t_idx.assign(n_edges, 0); sc_par.assign(n_edges, UINT32_MAX);
+              sc_dist.assign(n_edges, 0.0f);
+            }
+            ++sc_cur;
+            if (sc_cur == 0) { std::fill(sc_t_stamp.begin(), sc_t_stamp.end(), 0); std::fill(sc_v_stamp.begin(), sc_v_stamp.end(), 0); sc_cur = 1; }
+            for (uint32_t ri = static_cast<uint32_t>(target_after_cong); ri < route.size(); ++ri) {
+              const uint32_t re = route[ri];
+              if (re < n_edges && sc_t_stamp[re] != sc_cur) { sc_t_stamp[re] = sc_cur; sc_t_idx[re] = ri; }
+            }
+            auto cong_cost = [&](uint32_t v) -> float {
+              const float len = draft_ctx.edge_lengths_m ? draft_ctx.edge_lengths_m[v] : 10.0f;
+              const float cap_v = static_cast<float>((v < edge_gate_capacities_.size()) ? std::max(1U, edge_gate_capacities_[v]) : 1U);
+              const float rho = static_cast<float>(draft_ctx.live_volumes[v]) / cap_v;
+              return len * (1.0f + 6.0f * rho + 20.0f * rho * rho * rho);
+            };
+            using PNode = std::pair<float, uint32_t>;
+            std::priority_queue<PNode, std::vector<PNode>, std::greater<PNode>> pq;
+            sc_v_stamp[dst] = sc_cur; sc_par[dst] = UINT32_MAX; sc_dist[dst] = 0.0f;
+            pq.push({0.0f, dst});
+            uint32_t hit = UINT32_MAX, exp = 0;
+            while (!pq.empty() && exp < 4096) {
+              const auto [d, u] = pq.top(); pq.pop();
+              if (d > sc_dist[u]) continue;
+              if (sc_t_stamp[u] == sc_cur) { hit = u; break; }
+              ++exp;
+              const uint32_t ubeg = draft_ctx.graph_view->row_ptr[u], uend = draft_ctx.graph_view->row_ptr[u + 1];
+              for (uint32_t k = ubeg; k < uend; ++k) {
+                const uint32_t v = draft_ctx.graph_view->col_ind[k];
+                if (v >= n_edges || v == draft_ctx.cap_hold_edge_id) continue;
+                const float nd = d + cong_cost(v);
+                if (sc_v_stamp[v] != sc_cur || nd < sc_dist[v]) {
+                  sc_v_stamp[v] = sc_cur; sc_dist[v] = nd; sc_par[v] = u; pq.push({nd, v});
+                }
+              }
+            }
+            if (hit != UINT32_MAX) {
+              const uint32_t hit_ri = sc_t_idx[hit];
+              float orig_cost = 0.0f;
+              for (uint32_t ri = 1; ri <= hit_ri; ++ri) {
+                if (route[ri] < n_edges) orig_cost += cong_cost(route[ri]);
+              }
+              if (sc_dist[hit] + 1e-3f < orig_cost) {
+                std::vector<traffic::EdgeID> detour;
+                for (uint32_t cur = hit; cur != UINT32_MAX; cur = sc_par[cur]) detour.push_back(cur);
+                std::reverse(detour.begin(), detour.end());
+                const size_t new_len = detour.size() + (route.size() - hit_ri - 1);
+                if (new_len <= TRAFFIC_MAX_ROUTE_PATH && !detour.empty() && detour[0] == dst) {
+                  bool changed = (new_len != route.size());
+                  if (!changed) {
+                    for (size_t i = 0; i < detour.size(); ++i) {
+                      if (detour[i] != route[i]) { changed = true; break; }
+                    }
+                  }
+                  if (changed) {
+                    std::vector<traffic::EdgeID> new_route;
+                    new_route.reserve(new_len);
+                    for (const auto e : detour) new_route.push_back(e);
+                    for (uint32_t ri = hit_ri + 1; ri < route.size(); ++ri) new_route.push_back(route[ri]);
+                    std::vector<uint32_t> dummy_etas(new_route.size(), 0);
+                    route_arena_.UpdateRoute(winner.agent, new_route, dummy_etas);
+                    ++g_spawn_rerouted;
+                  }
+                }
+              }
+            }
+          }
+        }
+      } else if (winner.kind == 1) {
+        if (draft_pool.in_queue[winner.agent] != 0) {
+          draft_pool.in_queue[winner.agent] = 0;
+          if (draft_ctx.queue_volumes && draft_ctx.queue_volumes[winner.origin] > 0) draft_ctx.queue_volumes[winner.origin] -= 1;
+        }
+        (void)draft_pool.RemoveSpillbackWait(winner.agent);
+        if (winner.agent < draft_pool.spillback_start_time_sec.size()) {
+          draft_pool.spillback_start_time_sec[winner.agent] = 0.0f;
+        }
+        if (draft_ctx.live_volumes[winner.origin] > 0) draft_ctx.live_volumes[winner.origin] -= 1;
+        const uint32_t orig_e = draft_pool.current_edge[winner.agent];
+        if (draft_ctx.lane_credit && orig_e < draft_ctx.edge_count) {
+          draft_ctx.lane_credit[orig_e] -= 1.0;
+        }
+        draft_pool.current_edge[winner.agent] = dst;
+        draft_pool.pos_meters[winner.agent] = 0.0f;
+        draft_pool.velocity_mps[winner.agent] = item.entry_speed;
+        draft_pool.route_progress_idx[winner.agent] += 1;
+        draft_pool.edge_enter_time_sec[winner.agent] = draft_ctx.current_time_sec;
+        draft_pool.inv_edge_length_m[winner.agent] = item.inv_len;
+        draft_pool.status[winner.agent] = data_provider::AgentStatus::ACTIVE_FREE_FLOW;
+        draft_ctx.live_volumes[dst] += 1;
+      } else {
+        if (draft_hold_occ > 0) draft_hold_occ -= 1;
+        if (draft_ctx.cap_hold_edge_id < n_edges &&
+            draft_ctx.live_volumes[draft_ctx.cap_hold_edge_id] > 0) {
+          draft_ctx.live_volumes[draft_ctx.cap_hold_edge_id] -= 1;
+        }
+        draft_pool.in_queue[winner.agent] = 0;
+        (void)draft_pool.RemoveSpillbackWait(winner.agent);
+        if (winner.agent < draft_pool.cap_hold_edge.size()) {
+          draft_pool.cap_hold_edge[winner.agent] = 0;
+        }
+        if (winner.agent < draft_pool.cap_hold_source_edge.size()) {
+          draft_pool.cap_hold_source_edge[winner.agent] = 0;
+        }
+        if (winner.agent < draft_pool.cap_hold_entry_time_sec.size()) {
+          draft_pool.cap_hold_entry_time_sec[winner.agent] = 0;
+        }
+        if (winner.agent < draft_pool.cap_hold_route_inserted.size()) {
+          draft_pool.cap_hold_route_inserted[winner.agent] = 0;
+        }
+        const uint32_t orig_e = draft_pool.current_edge[winner.agent];
+        if (draft_ctx.lane_credit && orig_e < draft_ctx.edge_count) {
+          draft_ctx.lane_credit[orig_e] -= 1.0;
+        }
+        draft_pool.current_edge[winner.agent] = dst;
+        draft_pool.pos_meters[winner.agent] = 0.0f;
+        draft_pool.velocity_mps[winner.agent] = item.entry_speed;
+        draft_pool.route_progress_idx[winner.agent] += 1;
+        draft_pool.edge_enter_time_sec[winner.agent] = draft_ctx.current_time_sec;
+        draft_pool.inv_edge_length_m[winner.agent] = item.inv_len;
+        draft_pool.status[winner.agent] = data_provider::AgentStatus::ACTIVE_FREE_FLOW;
+        draft_ctx.live_volumes[dst] += 1;
+      }
+    }
+    if (!is_retry && draft_ctx.strict_cap_enabled) {
+      for (const auto &[id, orig] : blocked_full_heads) {
+        if (id >= n_agents || moved[id]) continue;
+        if (draft_pool.status[id] != data_provider::AgentStatus::ACTIVE_QUEUE) {
+          draft_pool.status[id] = data_provider::AgentStatus::ACTIVE_QUEUE;
+          draft_pool.spillback_start_time_sec[id] = draft_ctx.current_time_sec;
+          if (draft_pool.in_queue[id] != 0) {
+            throw std::logic_error("strict_priority_round_v2: non-queue agent has in_queue!=0");
+          }
+          draft_pool.in_queue[id] = 1;
+          if (draft_ctx.queue_volumes && orig < n_edges) {
+            draft_ctx.queue_volumes[orig].fetch_add(1U, std::memory_order_relaxed);
+          }
+          if (id >= draft_pool.spillback_wait_position.size() ||
+              draft_pool.spillback_wait_position[id] != data_provider::AgentPool::kNoSpillbackWaitPosition ||
+              !draft_pool.EnqueueSpillbackWait(id)) {
+            throw std::logic_error("strict_priority_round_v2: EnqueueSpillbackWait failed");
+          }
+        } else {
+          if (draft_pool.in_queue[id] == 0 ||
+              id >= draft_pool.spillback_wait_position.size() ||
+              draft_pool.spillback_wait_position[id] >= draft_pool.spillback_wait_queue.size() ||
+              draft_pool.spillback_wait_queue[draft_pool.spillback_wait_position[id]] != id) {
+            throw std::logic_error("strict_priority_round_v2: invalid spillback_wait membership");
+          }
+        }
+        draft_pool.velocity_mps[id] = 0.0f;
+      }
+    }
+    return commits;
+  };
+
+  static const bool prof_v2 = (std::getenv("TRAFFIC_PROFILE") != nullptr);
+  static uint64_t pv2_n = 0;
+  static double pv2_s0 = 0, pv2_p1 = 0, pv2_s1 = 0, pv2_fin = 0;
+  const auto tv_start = std::chrono::steady_clock::now();
+
+  // Фаза P1 (без каскада)
+  const uint32_t p1_commits = run_p1_round(false);
+  const auto tv_p1 = std::chrono::steady_clock::now();
+  std::chrono::steady_clock::time_point tv_s1_val = tv_p1, tv_s1_wfg = tv_p1, tv_fin_val0 = tv_p1;
+  if (strict_cap_fail_after_p1_for_test_) {
+    if (p1_commits == 0) {
+      throw std::logic_error("strict_v2: expected commits > 0 before injected late failure");
+    }
+    throw std::logic_error("strict_v2: injected late failure after P1 commits=" + std::to_string(p1_commits));
+  }
+
+  // Фаза S1 -> detector + V(S1) -> CAP release / NO_RELEASE -> S2 retry только при фактическом release
+  std::vector<std::vector<std::size_t>> draft_s1_forward;
+  std::vector<std::vector<std::size_t>> draft_s1_reverse;
+  std::vector<uint32_t> draft_s1_v_candidates;
+  std::vector<uint8_t> draft_s1_in_cycle;
+  bool draft_s1_no_release = false;
+  bool s1_modified = false;
+  if (draft_ctx.strict_cap_enabled) {
+    const auto& cap_snap = StrictCapDetector::ValidateCapSnapshot(
+        draft_pool, route_arena_, draft_live, draft_ctx.edge_attributes, draft_ctx.graph_view,
+        draft_ctx.cap_hold_edge_id, draft_hold_occ, draft_pool.cap_hold_queue,
+        draft_ctx.cap_hold_capacity, draft_ctx.queue_volumes,
+        draft_ctx.edge_lengths_m, draft_ctx.single_fifo_ignore_lanes,
+        edge_gate_capacities_, active_agents_, !draft_pool.spillback_wait_queue.empty());
+    if (!cap_snap.valid) {
+      throw std::logic_error("strict_v2: invalid CAP snapshot in S1");
+    }
+    tv_s1_val = std::chrono::steady_clock::now();
+    draft_s1_no_release = true;
+    const auto &s1_geom = cap_snap.geometry;
+    const uint32_t hold_edge = draft_ctx.cap_hold_edge_id;
+    const uint32_t hold_cap = cap_snap.effective_hold_capacity;
+    std::vector<uint32_t> cycle_agents;
+    if (!draft_pool.spillback_wait_queue.empty()) {
+      traffic::router::compute::CapBufferPolicy::BuildWaitForGraph(
+          cap_snap.agents, draft_pool.spillback_wait_queue, &draft_s1_forward, &draft_s1_reverse);
+      cycle_agents = traffic::router::compute::CapBufferPolicy::MarkCycleAgentIds(
+          cap_snap.agents, draft_pool.spillback_wait_queue, &draft_s1_forward, &draft_s1_reverse);
+      for (const uint32_t id : cycle_agents) {
+        const uint32_t orig = cap_snap.agents[id].current_edge;
+        const float olen = (orig < n_edges && draft_ctx.edge_lengths_m != nullptr)
+                               ? draft_ctx.edge_lengths_m[orig]
+                               : 0.0f;
+        if (id < n_agents && !moved[id] && orig < n_edges && hold_edge < n_edges &&
+            orig != hold_edge && draft_hold_occ < hold_cap &&
+            s1_geom.head[orig] == id &&
+            data_provider::IsAtEdgeBoundary(draft_pool.pos_meters[id], olen) &&
+            s1_geom.CanEnter(draft_pool, hold_edge, draft_live[hold_edge], hold_cap, id)) {
+          const auto route = route_arena_.GetRoute(id);
+          const uint16_t ridx = draft_pool.route_progress_idx[id];
+          const bool csr_ok = (ridx + 1 < route.size()) &&
+                              has_csr_edge(orig, hold_edge) &&
+                              has_csr_edge(hold_edge, route[ridx + 1]);
+          if (csr_ok) {
+            draft_s1_v_candidates.push_back(id);
+          }
+        }
+      }
+    }
+    if (!cycle_agents.empty()) ++g_scc_detected;
+    draft_cycle_detected = !cycle_agents.empty();
+    if (draft_cycle_detected) {
+      static const bool guided_pibt_enabled = []() {
+        const char* env = std::getenv("TRAFFIC_GUIDED_PIBT");
+        return env && (std::string(env) == "cong" || std::string(env) == "1");
+      }();
+      if (guided_pibt_enabled && !cycle_agents.empty()) {
+        draft_s1_in_cycle.assign(n_agents, 0);
+        for (const uint32_t cid : cycle_agents) {
+          if (cid < n_agents) draft_s1_in_cycle[cid] = 1;
+        }
+        GuidedPibtYieldOnS1(draft_ctx, draft_pool, cap_snap, draft_s1_forward, draft_s1_in_cycle);
+        s1_modified = true;
+        draft_cycle_detected = !traffic::router::compute::CapBufferPolicy::MarkCycleAgentIds(
+            cap_snap.agents, draft_pool.spillback_wait_queue).empty();
+      }
+    }
+    static const double detour_wait_sec = []() {
+      const char* env = std::getenv("TRAFFIC_ENROUTE_DETOUR_SEC");
+      return env ? std::strtod(env, nullptr) : 0.0;
+    }();
+    if (detour_wait_sec > 0.0 && draft_ctx.graph_view && !draft_pool.spillback_wait_queue.empty()) {
+      g_online_dual.InitFromEnv(n_edges, draft_ctx, draft_live, edge_gate_capacities_);
+      auto* or_ptr = router_manager_.GetOracleRouter();
+      {
+        static thread_local std::vector<double> last_detour_sec;
+        if (last_detour_sec.size() < n_agents) last_detour_sec.assign(n_agents, -1e9);
+        static thread_local std::vector<uint8_t> in_cyc_map;
+        if (in_cyc_map.size() < n_agents) in_cyc_map.assign(n_agents, 0);
+        for (const uint32_t cid : cycle_agents) {
+          if (cid < n_agents) in_cyc_map[cid] = 1;
+        }
+        uint32_t detoured_this_tick = 0;
+        uint32_t checked_this_tick = 0;
+        for (const uint32_t id : draft_pool.spillback_wait_queue) {
+          if (detoured_this_tick >= 16 || checked_this_tick >= 64) break;
+          if (id >= n_agents || in_cyc_map[id]) continue;
+          if (draft_pool.status[id] != data_provider::AgentStatus::ACTIVE_QUEUE) continue;
+          if (id >= draft_pool.spillback_start_time_sec.size()) continue;
+          const double wait_s = draft_ctx.current_time_sec - draft_pool.spillback_start_time_sec[id];
+          if (wait_s < detour_wait_sec) continue;
+          if (draft_ctx.current_time_sec - last_detour_sec[id] < 120.0) continue;
+          ++checked_this_tick;
+            const uint32_t cur_e = draft_pool.current_edge[id];
+            if (cur_e >= n_edges) continue;
+            const auto route = route_arena_.GetRoute(id);
+            const uint32_t prog = draft_pool.route_progress_idx[id];
+            if (prog + 1 >= route.size()) continue;
+            const uint32_t orig_next = route[prog + 1];
+            const uint32_t dest = route.back();
+            const uint32_t beg = draft_ctx.graph_view->row_ptr[cur_e];
+            const uint32_t end = draft_ctx.graph_view->row_ptr[cur_e + 1];
+            double best_cost = 1e18;
+            std::vector<traffic::EdgeID> best_path;
+            for (uint32_t k = beg; k < end; ++k) {
+              const uint32_t h = draft_ctx.graph_view->col_ind[k];
+              if (h >= n_edges || h == orig_next || h == draft_ctx.cap_hold_edge_id) continue;
+              const uint32_t cap_h = (h < edge_gate_capacities_.size()) ? edge_gate_capacities_[h] : 1U;
+              if (draft_live[h] * 4 >= cap_h * 3) continue;
+              if (!s1_geom.CanEnter(draft_pool, h, draft_live[h], cap_h, UINT32_MAX)) continue;
+              if (g_online_dual.use_cch && g_online_dual.cch_built) {
+                auto tq0 = std::chrono::steady_clock::now();
+                auto& ws = g_online_dual.cch_wss[omp_get_thread_num() % g_online_dual.cch_wss.size()];
+                uint32_t d_cs = g_online_dual.cch_router.QueryDistance(ws, h, dest);
+                auto tq1 = std::chrono::steady_clock::now();
+                g_online_dual.prof_query_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(tq1 - tq0).count();
+                if (d_cs < traffic::router::CchElimTreeRouter::kInfDist) {
+                  double cost = static_cast<double>(d_cs) * 0.01;
+                  if (cost < best_cost) {
+                    std::vector<uint32_t> p;
+                    auto tp0 = std::chrono::steady_clock::now();
+                    static const bool use_comp = (std::getenv("TRAFFIC_USE_CCH_COMPRESSED") != nullptr);
+                    if (use_comp) {
+                      std::vector<uint64_t> stack;
+                      g_online_dual.cch_router.QueryCompressedPath(ws, h, dest, stack);
+                      p.push_back(h);
+                      while (!stack.empty()) {
+                        uint32_t nxt = g_online_dual.cch_router.PopNextHop(stack);
+                        if (nxt == UINT32_MAX) break;
+                        p.push_back(nxt);
+                        if (nxt == dest || p.size() >= TRAFFIC_MAX_ROUTE_PATH) break;
+                      }
+                    } else {
+                      g_online_dual.cch_router.QueryPath(ws, h, dest, p);
+                    }
+                    auto tp1 = std::chrono::steady_clock::now();
+                    g_online_dual.prof_query_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(tp1 - tp0).count();
+                    if (!p.empty() && p.front() == h && p.back() == dest && 1 + p.size() <= TRAFFIC_MAX_ROUTE_PATH) {
+                      best_cost = cost;
+                      best_path = std::move(p);
+                    }
+                  }
+                }
+                continue;
+              }
+              if (g_online_dual.mode > 0) {
+                auto p = OnlineDualDijkstra(h, dest, draft_ctx.graph_view, n_edges,
+                                            draft_ctx.cap_hold_edge_id, g_online_dual.weights);
+                if (p.empty() || p.front() != h || p.back() != dest) continue;
+                if (1 + p.size() > TRAFFIC_MAX_ROUTE_PATH) continue;
+                double cost = 0.0;
+                for (auto pe : p) cost += g_online_dual.weights[pe];
+                if (cost < best_cost) {
+                  best_cost = cost;
+                  best_path = std::move(p);
+                }
+                continue;
+              }
+              auto res_exp = or_ptr
+                                 ? std::expected<traffic::RoutingResult, std::string>(
+                                       or_ptr->Route(h, dest, draft_ctx.current_time_sec))
+                                 : router_manager_.Route(h, dest, draft_ctx.current_time_sec);
+              if (!res_exp.has_value()) continue;
+              auto res = std::move(*res_exp);
+              if (res.total_weight >= traffic::INF_WEIGHT || res.path.empty() || res.path.front() != h || res.path.back() != dest) continue;
+              if (1 + res.path.size() > TRAFFIC_MAX_ROUTE_PATH) continue;
+              bool valid_csr = true;
+              for (size_t pi = 0; pi < res.path.size(); ++pi) {
+                const uint32_t pe = res.path[pi];
+                if (pe >= n_edges || pe == draft_ctx.cap_hold_edge_id) { valid_csr = false; break; }
+                if (pi + 1 < res.path.size() && !has_csr_edge(pe, res.path[pi + 1])) { valid_csr = false; break; }
+              }
+              if (valid_csr && static_cast<double>(res.total_weight) < best_cost) {
+                best_cost = static_cast<double>(res.total_weight);
+                best_path = std::move(res.path);
+              }
+            }
+            if (!best_path.empty()) {
+              std::vector<traffic::EdgeID> new_route;
+              new_route.reserve(1 + best_path.size());
+              new_route.push_back(cur_e);
+              new_route.insert(new_route.end(), best_path.begin(), best_path.end());
+              std::vector<uint32_t> dummy_etas(new_route.size(), 0);
+              route_arena_.UpdateRoute(id, new_route, dummy_etas);
+              draft_pool.route_progress_idx[id] = 0;
+              last_detour_sec[id] = draft_ctx.current_time_sec;
+              ++g_enroute_detour;
+              ++detoured_this_tick;
+              s1_modified = true;
+            } else {
+              last_detour_sec[id] = draft_ctx.current_time_sec - 45.0;
+            }
+          }
+        for (const uint32_t cid : cycle_agents) {
+          if (cid < n_agents) in_cyc_map[cid] = 0;
+        }
+      }
+    }
+    if (!strict_cap_no_release_for_test_ && strict_cap_force_release_agent_for_test_ != UINT32_MAX) {
+      if (!draft_cycle_detected || draft_hold_occ >= draft_ctx.cap_hold_capacity ||
+          std::find(draft_s1_v_candidates.begin(), draft_s1_v_candidates.end(),
+                    strict_cap_force_release_agent_for_test_) == draft_s1_v_candidates.end()) {
+        throw std::logic_error("strict_v2: forced release agent not in V(S1)");
+      }
+    }
+    if (draft_cycle_detected && !strict_cap_no_release_for_test_ &&
+        draft_hold_occ < draft_ctx.cap_hold_capacity) {
+      bool released = false;
+      const uint32_t chosen_id = (strict_cap_force_release_agent_for_test_ != UINT32_MAX)
+                                     ? strict_cap_force_release_agent_for_test_
+                                     : (draft_s1_v_candidates.empty() ? UINT32_MAX : draft_s1_v_candidates.front());
+      if (chosen_id != UINT32_MAX) {
+        const uint32_t head_id = chosen_id;
+        const uint32_t e = draft_pool.current_edge[head_id];
+        if (!moved[head_id] && e < n_edges && hold_edge < n_edges && e != hold_edge &&
+            draft_hold_occ < hold_cap && draft_live[hold_edge] < hold_cap &&
+            s1_geom.CanEnter(draft_pool, hold_edge, draft_live[hold_edge], hold_cap, head_id) &&
+            draft_pool.status[head_id] == data_provider::AgentStatus::ACTIVE_QUEUE) {
+          if (draft_ctx.live_volumes[e] > 0) draft_ctx.live_volumes[e] -= 1;
+          if (draft_pool.in_queue[head_id] != 0) {
+            draft_pool.in_queue[head_id] = 0;
+            if (draft_ctx.queue_volumes && draft_ctx.queue_volumes[e] > 0) {
+              draft_ctx.queue_volumes[e] -= 1;
+            }
+          }
+          (void)draft_pool.RemoveSpillbackWait(head_id);
+          draft_pool.status[head_id] = data_provider::AgentStatus::CAP_HOLD;
+          if (draft_ctx.cap_hold_edge_id < n_edges) {
+            draft_pool.current_edge[head_id] = draft_ctx.cap_hold_edge_id;
+            draft_pool.pos_meters[head_id] = 0.0f;
+            const float hlen = (draft_ctx.edge_lengths_m && draft_ctx.edge_lengths_m[draft_ctx.cap_hold_edge_id] > 0.0f)
+                                   ? draft_ctx.edge_lengths_m[draft_ctx.cap_hold_edge_id]
+                                   : 10.0f;
+            draft_pool.inv_edge_length_m[head_id] = 1.0f / hlen;
+            if (head_id < draft_pool.cap_hold_edge.size()) draft_pool.cap_hold_edge[head_id] = draft_ctx.cap_hold_edge_id;
+            if (head_id < draft_pool.cap_hold_source_edge.size()) draft_pool.cap_hold_source_edge[head_id] = e;
+            if (head_id < draft_pool.cap_hold_entry_time_sec.size()) draft_pool.cap_hold_entry_time_sec[head_id] = draft_ctx.current_time_sec;
+            if (head_id < draft_pool.cap_hold_route_inserted.size()) draft_pool.cap_hold_route_inserted[head_id] = 0;
+            draft_ctx.live_volumes[draft_ctx.cap_hold_edge_id] += 1;
+          }
+          draft_pool.cap_hold_queue.push_back(head_id);
+          draft_hold_occ += 1;
+          moved[head_id] = 1;
+          released = true;
+          s1_modified = true;
+        }
+      }
+      if (released) {
+        const auto& s2_snap = StrictCapDetector::ValidateCapSnapshot(
+            draft_pool, route_arena_, draft_live, draft_ctx.edge_attributes, draft_ctx.graph_view,
+            draft_ctx.cap_hold_edge_id, draft_hold_occ, draft_pool.cap_hold_queue,
+            draft_ctx.cap_hold_capacity, draft_ctx.queue_volumes,
+            draft_ctx.edge_lengths_m, draft_ctx.single_fifo_ignore_lanes,
+            edge_gate_capacities_, active_agents_);
+        if (!s2_snap.valid) {
+          throw std::logic_error("strict_v2: invalid S2 CAP snapshot before retry");
+        }
+        const uint32_t retry_commits = run_p1_round(true);
+        if (strict_cap_fail_after_retry_for_test_) {
+          if (retry_commits == 0) {
+            throw std::logic_error("strict_v2: expected retry_commits > 0 before injected failure");
+          }
+          throw std::logic_error("strict_v2: injected late failure after release+retry commits=" +
+                                 std::to_string(retry_commits));
+        }
+      }
+    }
+    tv_fin_val0 = std::chrono::steady_clock::now();
+    if (s1_modified) {
+      const auto& final_snap = StrictCapDetector::ValidateCapSnapshot(
+          draft_pool, route_arena_, draft_live, draft_ctx.edge_attributes, draft_ctx.graph_view,
+          draft_ctx.cap_hold_edge_id, draft_hold_occ, draft_pool.cap_hold_queue,
+          draft_ctx.cap_hold_capacity, draft_ctx.queue_volumes,
+          draft_ctx.edge_lengths_m, draft_ctx.single_fifo_ignore_lanes,
+          edge_gate_capacities_, active_agents_, false);
+      if (!final_snap.valid) {
+        throw std::logic_error("strict_v2: invalid final CAP snapshot before PublishRound");
+      }
+    }
+  }
+  const auto tv_fin = std::chrono::steady_clock::now();
+  if (prof_v2) {
+    static double pv2_s1v = 0.0, pv2_fv = 0.0;
+    pv2_p1 += std::chrono::duration<double, std::milli>(tv_p1 - tv_start).count();
+    pv2_fin += std::chrono::duration<double, std::milli>(tv_fin - tv_p1).count();
+    pv2_s1v += std::chrono::duration<double, std::milli>(tv_s1_val - tv_p1).count();
+    pv2_fv += std::chrono::duration<double, std::milli>(tv_fin - tv_fin_val0).count();
+    if (++pv2_n % 50 == 0) {
+      std::fprintf(stderr, "[PROF_V2] n=%llu p1=%.2fms s1_and_final=%.2fms (s1_val=%.2fms fin_val=%.2fms)\n",
+                   (unsigned long long)pv2_n, pv2_p1 / 50.0, pv2_fin / 50.0, pv2_s1v / 50.0, pv2_fv / 50.0);
+      pv2_p1 = pv2_fin = pv2_s1v = pv2_fv = 0.0;
+    }
+  }
+
+  // Единственная небросающая точка публикации (PublishRound)
+  [&]() noexcept {
+    agent_pool_.status.swap(draft_pool.status);
+    agent_pool_.current_edge.swap(draft_pool.current_edge);
+    agent_pool_.pos_meters.swap(draft_pool.pos_meters);
+    agent_pool_.velocity_mps.swap(draft_pool.velocity_mps);
+    agent_pool_.route_progress_idx.swap(draft_pool.route_progress_idx);
+    agent_pool_.edge_enter_time_sec.swap(draft_pool.edge_enter_time_sec);
+    agent_pool_.inv_edge_length_m.swap(draft_pool.inv_edge_length_m);
+    agent_pool_.in_queue.swap(draft_pool.in_queue);
+    agent_pool_.is_waiting_route.swap(draft_pool.is_waiting_route);
+    agent_pool_.next_waypoint_idx.swap(draft_pool.next_waypoint_idx);
+    agent_pool_.spillback_start_time_sec.swap(draft_pool.spillback_start_time_sec);
+    agent_pool_.transition_queue.swap(draft_pool.transition_queue);
+    agent_pool_.spillback_wait_queue.swap(draft_pool.spillback_wait_queue);
+    agent_pool_.spillback_wait_position.swap(draft_pool.spillback_wait_position);
+    agent_pool_.cap_hold_queue.swap(draft_pool.cap_hold_queue);
+    agent_pool_.cap_hold_edge.swap(draft_pool.cap_hold_edge);
+    agent_pool_.cap_hold_source_edge.swap(draft_pool.cap_hold_source_edge);
+    agent_pool_.cap_hold_entry_time_sec.swap(draft_pool.cap_hold_entry_time_sec);
+    agent_pool_.cap_hold_route_inserted.swap(draft_pool.cap_hold_route_inserted);
+
+    admission_queue_.swap(draft_admission);
+    // waiting_admission_ and trip_spawn_sim_time_ updated in-place
+    total_spawns_ += draft_spawn_delta;
+    strict_cap_hold_occupancy_ = draft_hold_occ;
+    ctx.strict_cap_cycle_detected = draft_cycle_detected;
+    if (ctx.completed_agents_out != nullptr) {
+      ctx.completed_agents_out->swap(draft_completed);
+    }
+    last_s1_forward_.swap(draft_s1_forward);
+    last_s1_reverse_.swap(draft_s1_reverse);
+    last_s1_v_candidates_.swap(draft_s1_v_candidates);
+    last_s1_in_cycle_.swap(draft_s1_in_cycle);
+    last_s1_no_release_ = draft_s1_no_release;
+    last_finish_events_.swap(draft_finish_events);
+  }();
+  ++g_online_dual.prof_ticks;
+  auto t_step1 = std::chrono::steady_clock::now();
+  g_online_dual.prof_step_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t_step1 - t_step0).count();
+  if (g_online_dual.use_cch && (g_online_dual.prof_ticks % 10000 == 0)) {
+    double tot_ms = g_online_dual.prof_step_ns * 1e-6;
+    double cust_ms = g_online_dual.prof_cust_ns * 1e-6;
+    double qry_ms = g_online_dual.prof_query_ns * 1e-6;
+    double pibt_ms = std::max(0.0, tot_ms - cust_ms - qry_ms);
+    std::cout << "[CCH_PROF] ticks=" << g_online_dual.prof_ticks
+              << " total_ms=" << tot_ms
+              << " cch_cust_ms=" << cust_ms
+              << " cch_query_ms=" << qry_ms
+              << " pibt_v5_ms=" << pibt_ms << "\n" << std::flush;
+  }
+}
+
+void TrafficEngine::GuidedPibtYieldOnS1(
+    data_provider::PhysicsContext &ctx,
+    data_provider::AgentPool &pool,
+    const StrictCapDetector::Snapshot &snap,
+    const std::vector<std::vector<std::size_t>> &s1_forward,
+    const std::vector<uint8_t> &in_cycle) {
+  (void)s1_forward;
+  const uint32_t n_edges = ctx.edge_count;
+  if (ctx.graph_view == nullptr || ctx.graph_view->row_ptr == nullptr ||
+      ctx.graph_view->col_ind == nullptr || n_edges == 0) {
+    return;
+  }
+
+  // Переиспользуемые stamp-буферы для 160k рёбер (без O(V) аллокаций на каждый вызов).
+  static thread_local std::vector<uint32_t> target_stamp;
+  static thread_local std::vector<uint32_t> target_idx;
+  static thread_local std::vector<uint32_t> vis_stamp;
+  static thread_local std::vector<uint32_t> parent_edge;
+  static thread_local std::vector<float> dist_arr;
+  static thread_local uint32_t cur_stamp = 1;
+  if (target_stamp.size() < n_edges) {
+    target_stamp.assign(n_edges, 0);
+    target_idx.assign(n_edges, 0);
+    vis_stamp.assign(n_edges, 0);
+    parent_edge.assign(n_edges, UINT32_MAX);
+    dist_arr.assign(n_edges, 0.0f);
+  }
+
+  for (uint32_t id : pool.spillback_wait_queue) {
+    if (id >= in_cycle.size() || !in_cycle[id]) continue;
+    const uint32_t cur_e = pool.current_edge[id];
+    if (cur_e >= n_edges) continue;
+    const auto route = route_arena_.GetRoute(id);
+    const uint32_t prog = pool.route_progress_idx[id];
+    if (prog + 1 >= route.size()) continue;
+    const uint32_t orig_next = route[prog + 1];
+
+    // Ищем свободного соседа h для cur_e (свободное место и не cap_hold_edge_id).
+    const uint32_t beg = ctx.graph_view->row_ptr[cur_e];
+    const uint32_t end = ctx.graph_view->row_ptr[cur_e + 1];
+    auto oracle_fallback_via = [&](uint32_t target_id, uint32_t via_edge,
+                                   const auto& t_route, uint32_t t_prog) -> bool {
+      auto* or_ptr = router_manager_.GetOracleRouter();
+      if (!or_ptr) return false;
+      auto res = or_ptr->Route(via_edge, t_route.back(), ctx.current_time_sec);
+      if (res.total_weight >= traffic::INF_WEIGHT || res.path.empty() ||
+          res.path.front() != via_edge || res.path.back() != t_route.back()) {
+        return false;
+      }
+      if (1 + res.path.size() > TRAFFIC_MAX_ROUTE_PATH) return false;
+      for (size_t pi = 0; pi < res.path.size(); ++pi) {
+        const uint32_t pe = res.path[pi];
+        if (pe >= n_edges || pe == ctx.cap_hold_edge_id) return false;
+        if (pi + 1 < res.path.size()) {
+          bool ok = false;
+          const uint32_t pb = ctx.graph_view->row_ptr[pe], pe_end = ctx.graph_view->row_ptr[pe + 1];
+          for (uint32_t pk = pb; pk < pe_end; ++pk) {
+            if (ctx.graph_view->col_ind[pk] == res.path[pi + 1]) { ok = true; break; }
+          }
+          if (!ok) return false;
+        }
+      }
+      std::vector<traffic::EdgeID> new_route;
+      new_route.reserve(1 + res.path.size());
+      new_route.push_back(t_route[t_prog]);
+      new_route.insert(new_route.end(), res.path.begin(), res.path.end());
+      std::vector<uint32_t> dummy_etas(new_route.size(), 0);
+      route_arena_.UpdateRoute(target_id, new_route, dummy_etas);
+      pool.route_progress_idx[target_id] = 0;
+      ++g_yield_success;
+      return true;
+    };
+    auto try_reroute_via = [&](uint32_t target_id, uint32_t via_edge) -> bool {
+      const auto t_route = route_arena_.GetRoute(target_id);
+      const uint32_t t_prog = pool.route_progress_idx[target_id];
+      if (t_prog + 1 >= t_route.size()) return false;
+
+      ++cur_stamp;
+      if (cur_stamp == 0) {
+        std::fill(target_stamp.begin(), target_stamp.end(), 0);
+        std::fill(vis_stamp.begin(), vis_stamp.end(), 0);
+        cur_stamp = 1;
+      }
+      const uint32_t t_stamp = cur_stamp;
+      for (uint32_t idx = t_prog + 1; idx < t_route.size(); ++idx) {
+        const uint32_t re = t_route[idx];
+        if (re < n_edges && target_stamp[re] != t_stamp) {
+          target_stamp[re] = t_stamp;
+          target_idx[re] = idx;
+        }
+      }
+
+      using PNode = std::pair<float, uint32_t>;
+      std::priority_queue<PNode, std::vector<PNode>, std::greater<PNode>> pq;
+      vis_stamp[via_edge] = t_stamp;
+      parent_edge[via_edge] = UINT32_MAX;
+      dist_arr[via_edge] = 0.0f;
+      pq.push({0.0f, via_edge});
+
+      uint32_t hit_edge = UINT32_MAX;
+      uint32_t expansions = 0;
+      while (!pq.empty() && expansions < 4096) {
+        const auto [d, u] = pq.top();
+        pq.pop();
+        if (d > dist_arr[u]) continue;
+        if (target_stamp[u] == t_stamp) {
+          hit_edge = u;
+          break;
+        }
+        ++expansions;
+        const uint32_t ubeg = ctx.graph_view->row_ptr[u];
+        const uint32_t uend = ctx.graph_view->row_ptr[u + 1];
+        for (uint32_t k = ubeg; k < uend; ++k) {
+          const uint32_t v = ctx.graph_view->col_ind[k];
+          if (v >= n_edges || v == ctx.cap_hold_edge_id) continue;
+          const float len = ctx.edge_lengths_m ? ctx.edge_lengths_m[v] : 10.0f;
+          const float cap_v = static_cast<float>((v < edge_gate_capacities_.size()) ? std::max(1U, edge_gate_capacities_[v]) : 1U);
+          const float rho = static_cast<float>(ctx.live_volumes[v]) / cap_v;
+          const float w = len * (1.0f + 4.0f * rho * rho);
+          const float nd = d + w;
+          if (vis_stamp[v] != t_stamp || nd < dist_arr[v]) {
+            vis_stamp[v] = t_stamp;
+            dist_arr[v] = nd;
+            parent_edge[v] = u;
+            pq.push({nd, v});
+          }
+        }
+      }
+      if (hit_edge == UINT32_MAX) {
+        return oracle_fallback_via(target_id, via_edge, t_route, t_prog);
+      }
+
+      std::vector<traffic::EdgeID> detour;
+      for (uint32_t cur = hit_edge; cur != UINT32_MAX; cur = parent_edge[cur]) {
+        detour.push_back(cur);
+      }
+      std::reverse(detour.begin(), detour.end());
+      const uint32_t hit_ridx = target_idx[hit_edge];
+      const std::size_t new_len = 1 + detour.size() + (t_route.size() - hit_ridx - 1);
+      if (new_len > TRAFFIC_MAX_ROUTE_PATH) {
+        return oracle_fallback_via(target_id, via_edge, t_route, t_prog);
+      }
+
+      std::vector<traffic::EdgeID> new_route;
+      new_route.reserve(new_len);
+      new_route.push_back(t_route[t_prog]);
+      for (const auto e : detour) new_route.push_back(e);
+      for (uint32_t i = hit_ridx + 1; i < t_route.size(); ++i) new_route.push_back(t_route[i]);
+
+      std::vector<uint32_t> dummy_etas(new_route.size(), 0);
+      route_arena_.UpdateRoute(target_id, new_route, dummy_etas);
+      pool.route_progress_idx[target_id] = 0;
+      ++g_yield_success;
+      return true;
+    };
+
+    bool had_free_exit = false;
+    bool yield_ok = false;
+    for (uint32_t k = beg; k < end; ++k) {
+      const uint32_t v = ctx.graph_view->col_ind[k];
+      if (v >= n_edges || v == orig_next || v == ctx.cap_hold_edge_id) continue;
+      const uint32_t cap_v = (v < edge_gate_capacities_.size()) ? edge_gate_capacities_[v] : 1U;
+      if (ctx.live_volumes[v] < cap_v && snap.geometry.CanEnter(pool, v, ctx.live_volumes[v], cap_v, UINT32_MAX)) {
+        had_free_exit = true;
+        if (try_reroute_via(id, v)) {
+          yield_ok = true;
+          break;
+        }
+      }
+    }
+    if (yield_ok) continue;
+
+    if (!had_free_exit) {
+      // 2-шаговый PIBT: пробуем освободить соседа h, если его голова hid в ACTIVE_QUEUE может уступить на свободный h2 с локальным слиянием.
+      bool pushed_2hop = false;
+      for (uint32_t k = beg; k < end && !pushed_2hop; ++k) {
+        const uint32_t h = ctx.graph_view->col_ind[k];
+        if (h >= n_edges || h == orig_next || h == ctx.cap_hold_edge_id) continue;
+        const uint32_t hid = snap.geometry.head[h];
+        if (hid == data_provider::StrictFifoGeometry::kNone || hid >= pool.Size() ||
+            pool.status[hid] != data_provider::AgentStatus::ACTIVE_QUEUE) continue;
+        const auto h_route = route_arena_.GetRoute(hid);
+        const uint32_t h_prog = pool.route_progress_idx[hid];
+        if (h_prog + 1 >= h_route.size()) continue;
+        const uint32_t h_next = h_route[h_prog + 1];
+        const uint32_t hbeg = ctx.graph_view->row_ptr[h], hend = ctx.graph_view->row_ptr[h + 1];
+        for (uint32_t k2 = hbeg; k2 < hend; ++k2) {
+          const uint32_t h2 = ctx.graph_view->col_ind[k2];
+          if (h2 >= n_edges || h2 == h_next || h2 == ctx.cap_hold_edge_id) continue;
+          const uint32_t cap_h2 = (h2 < edge_gate_capacities_.size()) ? edge_gate_capacities_[h2] : 1U;
+          if (ctx.live_volumes[h2] < cap_h2 && snap.geometry.CanEnter(pool, h2, ctx.live_volumes[h2], cap_h2, UINT32_MAX)) {
+            if (try_reroute_via(hid, h2)) {
+              pushed_2hop = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!pushed_2hop) ++g_yield_no_free_exit;
+      continue;
+    }
+
+    ++g_yield_no_merge;
+  }
+}
+
+} // namespace traffic::core

@@ -204,7 +204,7 @@ class StrictCapDetector {
       const float inverse = pool.inv_edge_length_m[id];
       const float pos = pool.pos_meters[id];
       if (!std::isfinite(inverse) || inverse <= 0.0f ||
-          std::abs(1.0f / inverse - length) > EdgeBoundaryTolerance(length) ||
+          std::abs(1.0f - inverse * length) > inverse * EdgeBoundaryTolerance(length) ||
           !std::isfinite(pos) || pos < 0.0f ||
           pos > (single_fifo_ignore_lanes ? length : length + EdgeBoundaryTolerance(length)) ||
           (is_queue && !IsAtEdgeBoundary(pos, length)) ||
@@ -245,8 +245,91 @@ class StrictCapDetector {
     };
 
     if (!active_agents.empty()) {
+      prev_touched_agents.assign(active_agents.begin(), active_agents.end());
+      bool all_ok = true;
+      const std::size_t na = active_agents.size();
+      const std::uint32_t* __restrict wait_gen_ptr = wait_gen.data();
+      const std::uint32_t* __restrict hold_gen_ptr = hold_gen.data();
+      auto* __restrict agents_ptr = result.agents.data();
+      #if 0
+      #pragma omp parallel for schedule(static, 256) reduction(&&:all_ok) if(na >= 1024)
+      #endif
+      for (std::size_t i = 0; i < na; ++i) {
+        const std::uint32_t id = active_agents[i];
+        if (id >= n) { all_ok = false; continue; }
+        const auto status = pool.status[id];
+        const bool is_queue = status == traffic::data_provider::AgentStatus::ACTIVE_QUEUE;
+        const bool is_free = status == traffic::data_provider::AgentStatus::ACTIVE_FREE_FLOW;
+        const bool is_hold = status == traffic::data_provider::AgentStatus::CAP_HOLD;
+        const bool is_inactive = status == traffic::data_provider::AgentStatus::INACTIVE;
+        const bool is_virtual = status == traffic::data_provider::AgentStatus::VIRTUAL_BUFFER;
+        if (!(is_queue || is_free || is_hold || is_inactive || is_virtual)) { all_ok = false; continue; }
+
+        const bool has_position = pool.spillback_wait_position[id] !=
+            AgentPool::kNoSpillbackWaitPosition;
+        const bool geometric = pool.in_queue[id] != 0;
+        if (pool.in_queue[id] > 1 || is_virtual || (is_queue && !geometric) ||
+            (geometric && !is_queue && !is_free) ||
+            (is_queue != (wait_gen_ptr[id] == g)) ||
+            (has_position != (wait_gen_ptr[id] == g)) ||
+            ((hold_gen_ptr[id] == g) != is_hold)) {
+          all_ok = false; continue;
+        }
+        if (is_inactive) {
+          agents_ptr[id].owns_resource = false;
+          continue;
+        }
+        const auto edge = pool.current_edge[id];
+        if (edge >= edge_count || pool.total_waypoints[id] > pool.waypoints[id].size() ||
+            pool.next_waypoint_idx[id] > pool.total_waypoints[id]) { all_ok = false; continue; }
+        const float length = lengths ? lengths[edge] : edge_attributes[edge].length_m;
+        const float inverse = pool.inv_edge_length_m[id];
+        const float pos = pool.pos_meters[id];
+        if (!std::isfinite(inverse) || inverse <= 0.0f ||
+            std::abs(1.0f - inverse * length) > inverse * EdgeBoundaryTolerance(length) ||
+            !std::isfinite(pos) || pos < 0.0f ||
+            pos > (single_fifo_ignore_lanes ? length : length + EdgeBoundaryTolerance(length)) ||
+            (is_queue && !IsAtEdgeBoundary(pos, length)) ||
+            (is_free && geometric && IsAtEdgeBoundary(pos, length))) { all_ok = false; continue; }
+
+        const auto route = routes.GetRoute(static_cast<std::uint32_t>(id));
+        const std::uint32_t progress = pool.route_progress_idx[id];
+        if (route.empty()) {
+          if (!is_free || !pool.is_waiting_route[id] || progress != 0) { all_ok = false; continue; }
+        } else {
+          if (progress >= route.size() ||
+              (!is_hold && route[progress] != edge)) { all_ok = false; continue; }
+          if (is_hold && (edge != hold_edge || pool.cap_hold_edge[id] != hold_edge ||
+                          pool.cap_hold_source_edge[id] != route[progress] ||
+                          pool.cap_hold_route_inserted[id] != 0 || progress + 1 >= route.size())) {
+            all_ok = false; continue;
+          }
+        }
+        auto &view = agents_ptr[id];
+        view.queued = is_queue;
+        view.current_edge = edge;
+        view.owns_resource = true;
+        view.cap_hold = is_hold;
+        const bool has_next = progress + 1 < route.size();
+        view.next_edge = has_next ? route[progress + 1] : UINT32_MAX;
+        view.has_physical_transition = has_next &&
+            HasCsrTransition(graph, edge_count, edge, view.next_edge);
+        if ((is_queue && !has_next) || (has_next && !view.has_physical_transition)) {
+          all_ok = false; continue;
+        }
+      }
+      if (!all_ok) return invalid_snap;
       for (const std::uint32_t id : active_agents) {
-        if (id >= n || !check_agent(id)) return invalid_snap;
+        if (pool.status[id] == traffic::data_provider::AgentStatus::INACTIVE) continue;
+        const std::uint32_t edge = pool.current_edge[id];
+        if (edge_gen[edge] != g) {
+          edge_gen[edge] = g;
+          roster_counts[edge] = 0;
+          queue_counts[edge] = 0;
+          touched_edges.push_back(edge);
+        }
+        ++roster_counts[edge];
+        if (pool.in_queue[id] != 0) ++queue_counts[edge];
       }
       if (build_geometry && !result.geometry.Build(pool, edge_count, active_agents)) return invalid_snap;
     } else {
