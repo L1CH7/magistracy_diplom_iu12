@@ -1,4 +1,5 @@
 #include "core/traffic_engine.hpp"
+#include "core/strict_cap_detector.hpp"
 #include "common/net/inproc_transport.hpp"
 #include "data_provider/scenario_generator.hpp"
 
@@ -59,10 +60,18 @@ TrafficEngine::TrafficEngine(const std::vector<int> &router_cores)
 TrafficEngine::~TrafficEngine() { Stop(); }
 
 std::expected<void, std::string>
-TrafficEngine::Init(const std::string &data_path) {
+TrafficEngine::Init(const std::string &data_path,
+                    const std::filesystem::path &scenario_path) {
   auto graph_status = router_manager_.LoadGraphs(data_path);
   if (!graph_status) {
     return std::unexpected(graph_status.error());
+  }
+
+  if (strict_so_config_.enabled &&
+      strict_so_config_.buffer_mode ==
+          router::compute::StrictSoConfig::BufferMode::kCap) {
+    // Строгий CAP включается только после загрузки явного сценария с hold-ресурсом.
+    // До LoadConfig проверка невозможна; блокировка выполняется ниже после парсинга.
   }
 
   auto mpr_transport = std::make_unique<common::net::InProcTransport>();
@@ -99,8 +108,10 @@ TrafficEngine::Init(const std::string &data_path) {
   }
 
   if (router_manager_.get_geometry_store()) {
-    std::string sc_path = data_path + "/../configs/simulation/scenario.yaml";
-    if (!std::filesystem::exists(sc_path)) {
+    std::string sc_path = scenario_path.empty()
+        ? data_path + "/../configs/simulation/scenario.yaml"
+        : scenario_path.string();
+    if (!std::filesystem::exists(sc_path) && scenario_path.empty()) {
       sc_path = "/home/lich/dev/bmstu/diplom-iu12/magistracy-diplom-iu12/configs/simulation/scenario.yaml";
     }
     bool loaded = hub_scenario_mgr_.LoadConfig(
@@ -109,9 +120,33 @@ TrafficEngine::Init(const std::string &data_path) {
         static_cast<uint32_t>(router_manager_.num_edges()));
     if (!loaded) {
       std::cerr << " [TrafficEngine] ВНИМАНИЕ: Сценарий " << sc_path << " НЕ загрузился!" << std::endl;
+      if (!scenario_path.empty()) {
+        return std::unexpected("Не удалось загрузить явно указанный сценарий: " + sc_path);
+      }
     } else {
       std::cout << " [TrafficEngine] Сценарий " << sc_path << " успешно загружен (суточный профиль активен)." << std::endl;
     }
+  }
+
+  if (strict_so_config_.enabled &&
+      strict_so_config_.buffer_mode ==
+          router::compute::StrictSoConfig::BufferMode::kCap) {
+    if (!hub_scenario_mgr_.GetStrictCapEnabled())
+      return std::unexpected("Режим strict_so_buffer=cap требует scenario mode: strict_cap");
+    if (!hub_scenario_mgr_.HasValidStrictCapHold(
+            static_cast<uint32_t>(router_manager_.num_edges()),
+            &router_manager_.get_view(),
+            router_manager_.get_edge_attributes_ptr()))
+      return std::unexpected("Strict CAP requires existing connected cap_hold_edge and positive cap_hold_capacity");
+    strict_cap_hold_capacity_ = hub_scenario_mgr_.GetCapHoldCapacity();
+    strict_cap_hold_edge_ = hub_scenario_mgr_.GetCapHoldEdge();
+    strict_cap_hold_occupancy_ = 0;
+    std::cout << " [TrafficEngine] Strict CAP hold resource: scenario="
+              << std::filesystem::absolute(scenario_path.empty()
+                     ? std::filesystem::path(data_path) / "../configs/simulation/scenario.yaml"
+                     : scenario_path).lexically_normal().string()
+              << " cap_hold_edge=" << strict_cap_hold_edge_
+              << " cap_hold_capacity=" << strict_cap_hold_capacity_ << std::endl;
   }
 
   return {};
@@ -175,6 +210,12 @@ void TrafficEngine::ResetState() {
   initial_demand_hash_ = 0;
   demand_sequence_hash_ = 14695981039346656037ull;
   teleported_jam_count_ = 0;
+  strict_so_cap_cycle_ticks_.store(0, std::memory_order_relaxed);
+  strict_so_cap_teleport_ticks_.store(0, std::memory_order_relaxed);
+  strict_so_cap_heads_released_ = 0;
+  strict_so_cap_returns_ = 0;
+  strict_cap_hold_occupancy_ = 0;
+  strict_cap_trace_ = {};
   trip_request_sim_time_.clear();
   trip_requested_.clear();
   trip_finished_.clear();
@@ -326,6 +367,8 @@ void TrafficEngine::SpawnAgents(uint32_t num_agents, uint16_t asf,
   router_manager_.UpdateOracleField(static_cast<uint32_t>(current_sim_time_));
   if (!demand_tape_replay_ && !initial_requests.empty()) {
     mpr_ep_->Send(initial_requests);
+    if (demand_tape_writer_)
+      demand_tape_dispatched_events_ += initial_requests.size();
   }
 
   for (uint32_t i = 0; i < num_agents; ++i) {
@@ -506,6 +549,14 @@ void TrafficEngine::Step(float dt) {
     // Допуск относится уже к новому времени: выпущенный агент не едет
     // задним числом в только что завершившемся физическом подшаге.
     HandleResponses();
+    if (ctx.strict_cap_enabled && i + 1 == sub_steps && dt > 0.0f) {
+      // Проверяем дедлок после обычных переходов и допуска на дорогу.
+      ctx.current_time_sec = static_cast<uint32_t>(current_sim_time_);
+      ctx.strict_cap_cycle_detected = StrictSoDetectWaitForCycle();
+      if (ctx.strict_cap_cycle_detected)
+        strict_so_cap_cycle_ticks_.fetch_add(1, std::memory_order_relaxed);
+      kin_system_.ProcessStrictCap(dt, ctx);
+    }
   }
 
   // Пустой путь физического агента — нарушение состояния, не скрытый финиш.
@@ -649,6 +700,8 @@ void TrafficEngine::Step(float dt) {
     }
   }
   if (!mpr_requests_buffer_.empty()) {
+    if (demand_tape_writer_)
+      demand_tape_dispatched_events_ += mpr_requests_buffer_.size();
     mpr_ep_->Send(mpr_requests_buffer_);
   }
 
@@ -1643,45 +1696,14 @@ float TrafficEngine::GetTrafficFlowPercent() const {
 }
 
 bool TrafficEngine::StrictSoDetectWaitForCycle() const {
-  // Wait-for граф НА УРОВНЕ РЁБЕР (O(queued + E), не O(n^2) по агентам):
-  // ребро u ждёт ребро v, если queued-агент на u собирается войти в v.
-  // Цикл в этом графе == цикл Коффмана (взаимное ожидание ёмкостей).
-  std::unordered_map<uint32_t, uint8_t> color; // 0 white, 1 gray, 2 black
-  std::unordered_map<uint32_t, std::vector<uint32_t>> waits;
-  color.reserve(waits.size() + 64);
-  for (size_t i = 0; i < agent_pool_.status.size(); ++i) {
-    const bool queued = agent_pool_.status[i] == data_provider::AgentStatus::ACTIVE_QUEUE ||
-                        agent_pool_.in_queue[i] != 0;
-    if (!queued) continue;
-    const auto route = route_arena_.GetRoute(static_cast<uint32_t>(i));
-    const uint32_t prog = agent_pool_.route_progress_idx[i];
-    if (prog + 1 >= route.size()) continue; // агент на последнем ребре маршрута
-    waits[agent_pool_.current_edge[i]].push_back(route[prog + 1]);
-    color.try_emplace(agent_pool_.current_edge[i], 0);
-  }
-  for (const auto &kv : waits) color.try_emplace(kv.first, 0);
-  // Итеративный DFS по wait-for графу рёбер.
-  std::vector<uint32_t> stack;
-  for (const auto &kv : waits) {
-    if (color[kv.first] != 0) continue;
-    stack.clear();
-    uint32_t cur = kv.first;
-    bool cycle = false;
-    while (true) {
-      const uint8_t c = color[cur];
-      if (c == 1) { cycle = true; break; }
-      if (c == 2) break;
-      color[cur] = 1;
-      stack.push_back(cur);
-      const auto it = waits.find(cur);
-      if (it == waits.end() || it->second.empty()) break;
-      cur = it->second.front(); // первого достаточно: цикл в wait-for не зависит от порядка
-    }
-    for (uint32_t e : stack) color[e] = 2;
-    if (cycle) return true;
-  }
-  return false;
+  return StrictCapDetector::HasWaitForCycle(
+      agent_pool_, route_arena_,
+      std::span<const std::uint32_t>(live_edge_volumes_.data(), live_edge_volumes_.size()),
+      router_manager_.get_edge_attributes_ptr(), &router_manager_.get_view(),
+      strict_cap_hold_edge_, strict_cap_hold_occupancy_, agent_pool_.cap_hold_queue,
+      strict_cap_hold_capacity_, queue_edge_volumes_.get());
 }
+
 
 data_provider::PhysicsContext
 TrafficEngine::MakePhysicsContext(uint32_t time_sec) const noexcept {
@@ -1699,6 +1721,12 @@ TrafficEngine::MakePhysicsContext(uint32_t time_sec) const noexcept {
   // Expose the static CSR weights (free-flow travel time per edge in seconds)
   const auto &view = router_manager_.get_view();
   ctx.static_weights = view.static_weights;
+  ctx.cap_hold_capacity = strict_cap_hold_capacity_;
+  ctx.cap_hold_edge_id = strict_cap_hold_edge_;
+  ctx.cap_hold_occupancy = &strict_cap_hold_occupancy_;
+  ctx.cap_trace_out = &strict_cap_trace_;
+  ctx.graph_view = &view;
+  ctx.edge_count = static_cast<uint32_t>(router_manager_.num_edges());
 
   // Подсистема противодействия заторам и дедлокам
   ctx.deadlock_mitigation_enabled = hub_scenario_mgr_.GetDeadlockMitigationEnabled();
@@ -1708,22 +1736,21 @@ TrafficEngine::MakePhysicsContext(uint32_t time_sec) const noexcept {
   ctx.meso_jam_threshold_pct = hub_scenario_mgr_.GetMesoJamThresholdPct();
   ctx.teleported_jam_count_out = const_cast<uint64_t *>(&teleported_jam_count_);
 
-  // ---- Strict SO mode: CAP-гейтинг телепорта (этап 5) ----
-  // При enabled=false (дефолт) блок не выполняется вовсе: поведение прежнее.
+  // Strict CAP (по контракту μ): отдельный контур без timeout/teleport.
+  // Обнаружение цикла здесь, явный release ровно одной головы — в
+  // DeadlockMitigationSystem::ProcessStrictCap.
   if (strict_so_config_.enabled &&
       strict_so_config_.buffer_mode ==
           router::compute::StrictSoConfig::BufferMode::kCap) {
-    const bool cycle = StrictSoDetectWaitForCycle();
-    if (cycle)
-      strict_so_cap_cycle_ticks_.fetch_add(1, std::memory_order_relaxed);
-    if (router::compute::CapBufferPolicy::AllowTeleportThisTick(
-            strict_so_config_.buffer_mode, cycle)) {
-      // Телепорт разрешён в этом тике: оставляем production-значение (3.0 c).
-      strict_so_cap_teleport_ticks_.fetch_add(1, std::memory_order_relaxed);
-    } else {
-      // Вне цикла Коффмана телепорт запрещён: буфер фактически бесконечен.
-      ctx.time_to_teleport_sec = 1e6f;
-    }
+    ctx.strict_cap_enabled = true;
+    ctx.cap_heads_released_out = &strict_so_cap_heads_released_;
+    ctx.cap_returns_out = &strict_so_cap_returns_;
+    ctx.cap_hold_capacity = strict_cap_hold_capacity_;
+    ctx.cap_hold_edge_id = strict_cap_hold_edge_;
+    ctx.cap_hold_occupancy = &strict_cap_hold_occupancy_;
+    ctx.cap_trace_out = &strict_cap_trace_;
+    // Teleport-timeout полностью отключён в строгом CAP.
+    ctx.time_to_teleport_sec = 1e6f;
   }
 
   return ctx;

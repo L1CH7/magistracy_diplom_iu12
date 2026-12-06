@@ -30,6 +30,8 @@ struct RoutingResult {
     
     std::vector<NodeID> path;
     std::vector<AbsoluteTime> etas; // Абсолютное время входа на каждое ребро
+    std::vector<AbsoluteTime> exits; // Абсолютное время выхода с каждого ребра
+    double physical_finish_sec = 0.0; // Точный выход для следующего участка маршрута
 };
 
 // Точка маршрута (привязка к конкретному ребру и смещение на нем)
@@ -91,6 +93,9 @@ struct GraphView {
     const EdgeID*     row_ptr;
     const NodeID*     col_ind;
     const EdgeWeight* static_weights;
+    const float* transition_delay_sec = nullptr; // Физическая задержка до въезда; не штраф CSR
+    uint32_t row_count = 0;
+    uint32_t edge_count = 0;
 
     struct Edge {
         NodeID to;
@@ -115,8 +120,10 @@ struct GraphView {
     };
 
     [[nodiscard]] inline EdgeRange get_edges(NodeID u) const noexcept {
+        if (!row_ptr || !col_ind || !static_weights || u >= row_count) return {{nullptr, nullptr}, {nullptr, nullptr}};
         const uint32_t start = row_ptr[u];
         const uint32_t end   = row_ptr[u + 1];
+        if (end < start || end > edge_count) return {{nullptr, nullptr}, {nullptr, nullptr}};
         return { {col_ind + start, static_weights + start}, {col_ind + end, static_weights + end} };
     }
 };

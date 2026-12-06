@@ -40,7 +40,8 @@ public:
     TrafficEngine & operator=( const TrafficEngine & ) = delete;
 
     // Initialization
-    std::expected< void, std::string > Init( const std::string & data_path );
+    std::expected< void, std::string > Init( const std::string & data_path,
+                                             const std::filesystem::path & scenario_path = {} );
 
     // Simulation Flow
     void SpawnAgents( uint32_t num_agents, uint16_t asf,
@@ -212,6 +213,7 @@ public:
     bool GetDiurnalProfileEnabled() const { return diurnal_profile_enabled_.load(std::memory_order_relaxed); }
     bool GetRespawnEnabled() const { return GetDiurnalProfileEnabled(); }
     bool GetDeadlockMitigationEnabled() const { return hub_scenario_mgr_.GetDeadlockMitigationEnabled(); }
+    bool GetStrictCapEnabled() const { return hub_scenario_mgr_.GetStrictCapEnabled(); }
     uint8_t GetDeadlockMitigationMode() const { return hub_scenario_mgr_.GetDeadlockMitigationMode(); }
     float GetTimeToTeleportSec() const { return hub_scenario_mgr_.GetTimeToTeleportSec(); }
     float GetMinVirtualSpeedMps() const { return hub_scenario_mgr_.GetMinVirtualSpeedMps(); }
@@ -222,10 +224,25 @@ public:
     // движка байт-в-байт прежнее (CAP-гейтинг телепорта не активен).
     void ConfigureStrictSo(const router::compute::StrictSoConfig & cfg) { strict_so_config_ = cfg; }
     const router::compute::StrictSoConfig & GetStrictSoConfig() const noexcept { return strict_so_config_; }
+    void ConfigureStrictCapForTest(const data_provider::PhysicsContext &ctx) noexcept {
+        strict_so_cap_context_ = ctx;
+        strict_so_cap_context_.strict_cap_enabled = true;
+    }
+    void ProcessStrictCapForTest(float dt) noexcept {
+        kin_system_.ProcessStrictCap(dt, strict_so_cap_context_);
+    }
     // Мониторинг CAP: тики с обнаруженным циклом Коффмана / тики, где CAP
     // разрешил телепорт (для CAP: только тики с циклом).
     [[nodiscard]] uint64_t GetStrictSoCapCycleTicks() const noexcept { return strict_so_cap_cycle_ticks_.load(std::memory_order_relaxed); }
     [[nodiscard]] uint64_t GetStrictSoCapTeleportTicks() const noexcept { return strict_so_cap_teleport_ticks_.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint64_t GetStrictSoCapHeadsReleased() const noexcept { return strict_so_cap_heads_released_; }
+    [[nodiscard]] uint64_t GetStrictSoCapReturns() const noexcept { return strict_so_cap_returns_; }
+    [[nodiscard]] uint32_t GetStrictCapHoldCapacity() const noexcept { return strict_cap_hold_capacity_; }
+    [[nodiscard]] uint32_t GetStrictCapHoldEdge() const noexcept { return strict_cap_hold_edge_; }
+    [[nodiscard]] uint32_t GetStrictCapHoldOccupancy() const noexcept { return strict_cap_hold_occupancy_; }
+    [[nodiscard]] const data_provider::PhysicsContext::CapTrace & GetStrictCapTrace() const noexcept { return strict_cap_trace_; }
+    [[nodiscard]] const data_provider::AgentPool & GetStrictCapAgentsForTest() const noexcept { return agent_pool_; }
+    [[nodiscard]] const data_provider::RouteArena & GetStrictCapRoutesForTest() const noexcept { return route_arena_; }
     // Мониторинг MSA-калькулятора (при отсутствии конфигурации diverge-узлов
     // пересчётов нет — честно отражаем это в отчёте).
     const router::compute::MsaSplitCalculator::Monitoring & GetStrictSoMsaMonitoring() const noexcept { return strict_so_msa_.monitoring(); }
@@ -299,6 +316,13 @@ private:
     router::compute::MsaSplitCalculator strict_so_msa_{0};
     mutable std::atomic< uint64_t > strict_so_cap_cycle_ticks_{ 0 };
     mutable std::atomic< uint64_t > strict_so_cap_teleport_ticks_{ 0 };
+    mutable uint64_t strict_so_cap_heads_released_{ 0 };
+    mutable uint64_t strict_so_cap_returns_{ 0 };
+    mutable uint32_t strict_cap_hold_capacity_{ 0 };
+    mutable uint32_t strict_cap_hold_edge_{ UINT32_MAX };
+    mutable uint32_t strict_cap_hold_occupancy_{ 0 };
+    mutable data_provider::PhysicsContext::CapTrace strict_cap_trace_{};
+    mutable data_provider::PhysicsContext strict_so_cap_context_{};
 
     // Communication
     std::unique_ptr< common::net::TypedEndpoint< traffic::common::net::RouteRequest, traffic::common::net::RouteResponse > > mpr_ep_;

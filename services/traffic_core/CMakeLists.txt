@@ -94,6 +94,28 @@ if(TRAFFIC_BUILD_TESTS)
         ZMQ::ZMQ
     )
 
+    add_executable(test_cap tests/test_cap.cpp)
+    target_include_directories(test_cap PRIVATE
+        src/modules/router/include
+        src/common
+        src
+    )
+    target_link_libraries(test_cap PRIVATE traffic_router)
+    add_test(NAME directed_cap_policy COMMAND test_cap)
+    set_tests_properties(directed_cap_policy PROPERTIES TIMEOUT 15)
+
+    add_executable(test_cap_runtime tests/test_cap_runtime.cpp)
+    target_include_directories(test_cap_runtime PRIVATE
+        src/modules/core/include
+        src/modules/data_provider/include
+        src/modules/router/include
+        src/common
+        src
+    )
+    target_link_libraries(test_cap_runtime PRIVATE traffic_data_provider traffic_router)
+    add_test(NAME directed_cap_runtime COMMAND test_cap_runtime)
+    set_tests_properties(directed_cap_runtime PROPERTIES TIMEOUT 15)
+
     add_executable(throughput_benchmark tests/throughput_benchmark.cpp)
     target_include_directories(throughput_benchmark PRIVATE 
         src/modules/router/include 
@@ -127,6 +149,10 @@ if(TRAFFIC_BUILD_TESTS)
         concurrentqueue
         ZMQ::ZMQ
     )
+
+    add_executable(test_kazan_f2 tests/test_kazan_f2.cpp)
+    target_include_directories(test_kazan_f2 PRIVATE src src/modules/router/include)
+    target_link_libraries(test_kazan_f2 PRIVATE traffic_router quill::quill)
 
     add_executable(router_algorithms_comparison tests/router_algorithms_comparison.cpp)
     target_include_directories(router_algorithms_comparison PRIVATE 

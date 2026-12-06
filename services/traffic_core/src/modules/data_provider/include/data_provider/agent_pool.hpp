@@ -2,6 +2,7 @@
 
 #include <vector>
 #include <cstdint>
+#include <limits>
 
 #include "common/graph_types.hpp"
 
@@ -16,7 +17,8 @@ enum class AgentStatus : uint8_t
     INACTIVE = 0,            // Агент не активен (еще не выехал из дома или финишировал)
     ACTIVE_FREE_FLOW = 1,    // Активен в свободной физической дорожной сети
     ACTIVE_QUEUE = 2,        // Стоит на конце ребра в хвосте очереди затора (0 м/с)
-    VIRTUAL_BUFFER = 3       // В виртуальном буфере SUMO (телепортация по маршруту)
+    VIRTUAL_BUFFER = 3,      // Виртуальный буфер SUMO (legacy-режим)
+    CAP_HOLD = 4             // Конечный физический CAP-буфер (hold)
 };
 
 /**
@@ -54,7 +56,45 @@ struct AgentPool
     std::vector< uint32_t > virtual_buffer_entry_time_sec; // Время входа в виртуальный буфер (сек)
     std::vector< uint16_t > virtual_buffer_edges_count;    // Количество ребер, пройденных в буфере
     std::vector< uint32_t > spillback_wait_queue;     // Компактный вектор индексов агентов, стоящих в хвосте очереди
-    std::vector< uint32_t > virtual_buffer_queue;    // Компактный вектор индексов агентов в буфере SUMO
+    std::vector< uint32_t > spillback_wait_position;  // Позиция в компактном векторе или kNoSpillbackWaitPosition
+    static constexpr uint32_t kNoSpillbackWaitPosition =
+        std::numeric_limits<uint32_t>::max();
+    std::vector< uint32_t > virtual_buffer_queue;    // Компактный вектор legacy-буфера
+    std::vector< uint32_t > cap_hold_queue;          // Компактный конечный физический CAP-hold
+    std::vector< traffic::EdgeID > cap_hold_edge;    // Физическое ребро CAP-hold
+    std::vector< traffic::EdgeID > cap_hold_source_edge; // Исходное ребро до CAP-hold
+    std::vector< uint8_t > cap_hold_route_inserted; // Совместимость: strict CAP не вставляет фиктивное ребро
+    std::vector< uint32_t > cap_hold_entry_time_sec; // Время перемещения в отдельное конечное место ожидания
+
+    [[nodiscard]] bool EnqueueSpillbackWait(uint32_t agent_idx)
+    {
+        if (agent_idx >= spillback_wait_position.size() ||
+            spillback_wait_position[agent_idx] != kNoSpillbackWaitPosition) {
+            return false;
+        }
+        spillback_wait_position[agent_idx] =
+            static_cast<uint32_t>(spillback_wait_queue.size());
+        spillback_wait_queue.push_back(agent_idx);
+        return true;
+    }
+
+    [[nodiscard]] bool RemoveSpillbackWait(uint32_t agent_idx) noexcept
+    {
+        if (agent_idx >= spillback_wait_position.size()) return false;
+        const uint32_t position = spillback_wait_position[agent_idx];
+        if (position == kNoSpillbackWaitPosition ||
+            position >= spillback_wait_queue.size() ||
+            spillback_wait_queue[position] != agent_idx) {
+            return false;
+        }
+        // Strict CAP relies on a real FIFO order. Keep the remaining entries
+        // stable instead of swap-removing the selected head.
+        spillback_wait_queue.erase(spillback_wait_queue.begin() + position);
+        spillback_wait_position[agent_idx] = kNoSpillbackWaitPosition;
+        for (uint32_t i = position; i < spillback_wait_queue.size(); ++i)
+            spillback_wait_position[spillback_wait_queue[i]] = i;
+        return true;
+    }
 
     // === Buffer for agents finishing their current edge ===
     std::vector< uint32_t > transition_queue;
@@ -74,7 +114,17 @@ struct AgentPool
     {
         return status[idx] == AgentStatus::ACTIVE_FREE_FLOW ||
                status[idx] == AgentStatus::ACTIVE_QUEUE ||
-               status[idx] == AgentStatus::VIRTUAL_BUFFER;
+               status[idx] == AgentStatus::VIRTUAL_BUFFER ||
+               status[idx] == AgentStatus::CAP_HOLD;
+    }
+
+    /**
+     * @brief Проверяет физическое присутствие на дорожном ребре, исключая виртуальный буфер.
+     */
+    [[nodiscard]] bool IsPhysicalDriving( size_t idx ) const noexcept
+    {
+        return status[idx] == AgentStatus::ACTIVE_FREE_FLOW ||
+               status[idx] == AgentStatus::ACTIVE_QUEUE;
     }
 
     /**
@@ -106,10 +156,19 @@ struct AgentPool
         spillback_start_time_sec.assign( capacity, 0 );
         virtual_buffer_entry_time_sec.assign( capacity, 0 );
         virtual_buffer_edges_count.assign( capacity, 0 );
+        spillback_wait_queue.clear();
+        spillback_wait_position.assign(capacity, kNoSpillbackWaitPosition);
+        virtual_buffer_queue.clear();
+        cap_hold_queue.clear();
+        cap_hold_edge.assign(capacity, 0);
+        cap_hold_source_edge.assign(capacity, 0);
+        cap_hold_route_inserted.assign(capacity, 0);
+        cap_hold_entry_time_sec.assign(capacity, 0);
         spillback_wait_queue.reserve( capacity / 5 );
         virtual_buffer_queue.reserve( capacity / 10 );
 
-        // Initial capacity for transitions to avoid allocations during tick
+        // Повторное выделение пула не должно сохранять записи прошлого запуска.
+        transition_queue.clear();
         transition_queue.reserve( capacity / 10 );
     }
 

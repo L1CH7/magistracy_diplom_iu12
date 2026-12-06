@@ -25,7 +25,7 @@ public:
     {
         hot_states_.resize(max_nodes);
         cold_parents_.resize(max_nodes, traffic::INVALID_NODE);
-        pq_.reserve(max_nodes);
+        capacity_ok_ = ReserveQueue(pq_, max_nodes);
     }
 
     template<bool TrafficEnabled, bool ProfileEnabled>
@@ -40,6 +40,10 @@ public:
         traffic::RoutingResult result;
         result.path.reserve(1024);
         result.etas.reserve(1024);
+        if (!capacity_ok_) {
+            result.total_weight = traffic::INF_WEIGHT;
+            return result;
+        }
         if (source == target) {
             result.total_weight = 0;
             result.path = {source};
@@ -63,7 +67,12 @@ public:
         cold_parents_[source] = traffic::INVALID_NODE;
         
         pq_.clear();
-        pq_.push({h_source, source});
+        if (!PushQueue(pq_, {h_source, source})) {
+            result.total_weight = traffic::INF_WEIGHT;
+            result.path.clear();
+            result.etas.clear();
+            return result;
+        }
  
         while (!pq_.empty()) {
             auto [f_curr, u] = pq_.pop();
@@ -94,7 +103,12 @@ public:
                     hot_states_[v].h_score = h_v;
                     hot_states_[v].visit_id = current_visit_id_;
                     cold_parents_[v] = u;
-                    pq_.push({new_g + h_v, v});
+                    if (!PushQueue(pq_, {new_g + h_v, v})) {
+                        result.total_weight = traffic::INF_WEIGHT;
+                        result.path.clear();
+                        result.etas.clear();
+                        return result;
+                    }
                 }
             }
         }
@@ -155,6 +169,7 @@ private:
     const void* geom_store_;
     std::vector<HotNodeState> hot_states_;
     std::vector<traffic::NodeID> cold_parents_;
+    bool capacity_ok_ = false;
     PriorityQueueType pq_;
     traffic::PointCount current_visit_id_ = 0;
 };
