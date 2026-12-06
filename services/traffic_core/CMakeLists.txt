@@ -153,3 +153,6 @@ if(TRAFFIC_BUILD_TESTS)
         pthread
     )
 endif()
+add_executable(test_strict_priority_merge tests/test_strict_priority_merge.cpp)
+target_include_directories(test_strict_priority_merge PRIVATE src)
+target_link_libraries(test_strict_priority_merge PRIVATE traffic_core_core)

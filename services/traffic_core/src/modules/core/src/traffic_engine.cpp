@@ -833,6 +833,14 @@ void TrafficEngine::Step(float dt) {
           const double completed_time = static_cast<double>(real_time);
           completed_travel_time_sec_ += completed_time;
           completed_travel_time_sq_sec2_ += completed_time * completed_time;
+          extern std::vector<float> g_completed_trip_sec;
+          extern double g_completed_tkin_sum;
+          extern uint64_t g_completed_tkin_cnt;
+          g_completed_trip_sec.push_back(real_time);
+          if (free_flow > 0.0f) {
+            g_completed_tkin_sum += static_cast<double>(free_flow);
+            ++g_completed_tkin_cnt;
+          }
           ++completed_travel_time_count_;
         }
 
@@ -2636,6 +2644,9 @@ void TrafficEngine::MarkAgentInactive(uint32_t id) noexcept {
 }
 
 std::atomic<uint64_t> g_scc_detected{0};
+std::vector<float> g_completed_trip_sec;
+double g_completed_tkin_sum = 0.0;
+uint64_t g_completed_tkin_cnt = 0;
 std::atomic<uint64_t> g_yield_success{0};
 std::atomic<uint64_t> g_enroute_detour{0};
 std::atomic<uint64_t> g_siphon_blocks{0};

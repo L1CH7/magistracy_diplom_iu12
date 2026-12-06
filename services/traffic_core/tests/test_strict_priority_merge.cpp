@@ -2437,6 +2437,20 @@ void TestKazanD1Run(uint32_t max_steps, const std::string &out_json) {
   const uint64_t tel_jam = eng->GetTeleportedJamCount();
   eng->Stop();
 
+  double p99_trip = 0.0, p999_trip = 0.0, max_trip = 0.0, mean_tkin = 0.0;
+  {
+    auto trips = traffic::core::g_completed_trip_sec;
+    if (!trips.empty()) {
+      std::sort(trips.begin(), trips.end());
+      p99_trip = trips[std::min(trips.size() - 1, static_cast<size_t>(0.99 * trips.size()))];
+      p999_trip = trips[std::min(trips.size() - 1, static_cast<size_t>(0.999 * trips.size()))];
+      max_trip = trips.back();
+    }
+    if (traffic::core::g_completed_tkin_cnt > 0) {
+      mean_tkin = traffic::core::g_completed_tkin_sum / static_cast<double>(traffic::core::g_completed_tkin_cnt);
+    }
+  }
+
   std::ofstream js(out_json, std::ios::trunc);
   js << std::fixed << std::setprecision(3)
      << "{\n"
@@ -2462,6 +2476,10 @@ void TestKazanD1Run(uint32_t max_steps, const std::string &out_json) {
      << "  \"spawn_rerouted\": " << traffic::core::g_spawn_rerouted.load() << ",\n"
      << "  \"cap_heads_released\": " << cap_rel << ",\n"
      << "  \"teleported_jam_count\": " << tel_jam << ",\n"
+     << "  \"p99_trip_sec\": " << p99_trip << ",\n"
+     << "  \"p999_trip_sec\": " << p999_trip << ",\n"
+     << "  \"max_trip_sec\": " << max_trip << ",\n"
+     << "  \"mean_t_kin_sec\": " << mean_tkin << ",\n"
      << "  \"elapsed_sec\": " << dt << "\n"
      << "}\n";
 
