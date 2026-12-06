@@ -2,6 +2,7 @@
 
 #include <vector>
 #include <cstdint>
+#include <limits>
 
 #include "common/graph_types.hpp"
 
@@ -54,7 +55,41 @@ struct AgentPool
     std::vector< uint32_t > virtual_buffer_entry_time_sec; // Время входа в виртуальный буфер (сек)
     std::vector< uint16_t > virtual_buffer_edges_count;    // Количество ребер, пройденных в буфере
     std::vector< uint32_t > spillback_wait_queue;     // Компактный вектор индексов агентов, стоящих в хвосте очереди
+    std::vector< uint32_t > spillback_wait_position;  // Позиция в компактном векторе или kNoSpillbackWaitPosition
+    static constexpr uint32_t kNoSpillbackWaitPosition =
+        std::numeric_limits<uint32_t>::max();
     std::vector< uint32_t > virtual_buffer_queue;    // Компактный вектор индексов агентов в буфере SUMO
+
+    [[nodiscard]] bool EnqueueSpillbackWait(uint32_t agent_idx)
+    {
+        if (agent_idx >= spillback_wait_position.size() ||
+            spillback_wait_position[agent_idx] != kNoSpillbackWaitPosition) {
+            return false;
+        }
+        spillback_wait_position[agent_idx] =
+            static_cast<uint32_t>(spillback_wait_queue.size());
+        spillback_wait_queue.push_back(agent_idx);
+        return true;
+    }
+
+    [[nodiscard]] bool RemoveSpillbackWait(uint32_t agent_idx) noexcept
+    {
+        if (agent_idx >= spillback_wait_position.size()) return false;
+        const uint32_t position = spillback_wait_position[agent_idx];
+        if (position == kNoSpillbackWaitPosition ||
+            position >= spillback_wait_queue.size() ||
+            spillback_wait_queue[position] != agent_idx) {
+            return false;
+        }
+        const uint32_t moved_agent = spillback_wait_queue.back();
+        if (position + 1u != spillback_wait_queue.size()) {
+            spillback_wait_queue[position] = moved_agent;
+            spillback_wait_position[moved_agent] = position;
+        }
+        spillback_wait_queue.pop_back();
+        spillback_wait_position[agent_idx] = kNoSpillbackWaitPosition;
+        return true;
+    }
 
     // === Buffer for agents finishing their current edge ===
     std::vector< uint32_t > transition_queue;
@@ -75,6 +110,15 @@ struct AgentPool
         return status[idx] == AgentStatus::ACTIVE_FREE_FLOW ||
                status[idx] == AgentStatus::ACTIVE_QUEUE ||
                status[idx] == AgentStatus::VIRTUAL_BUFFER;
+    }
+
+    /**
+     * @brief Проверяет физическое присутствие на дорожном ребре, исключая виртуальный буфер.
+     */
+    [[nodiscard]] bool IsPhysicalDriving( size_t idx ) const noexcept
+    {
+        return status[idx] == AgentStatus::ACTIVE_FREE_FLOW ||
+               status[idx] == AgentStatus::ACTIVE_QUEUE;
     }
 
     /**
@@ -106,10 +150,14 @@ struct AgentPool
         spillback_start_time_sec.assign( capacity, 0 );
         virtual_buffer_entry_time_sec.assign( capacity, 0 );
         virtual_buffer_edges_count.assign( capacity, 0 );
+        spillback_wait_queue.clear();
+        spillback_wait_position.assign(capacity, kNoSpillbackWaitPosition);
+        virtual_buffer_queue.clear();
         spillback_wait_queue.reserve( capacity / 5 );
         virtual_buffer_queue.reserve( capacity / 10 );
 
-        // Initial capacity for transitions to avoid allocations during tick
+        // Повторное выделение пула не должно сохранять записи прошлого запуска.
+        transition_queue.clear();
         transition_queue.reserve( capacity / 10 );
     }
 

@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include "common/graph_types.hpp"
 #include "router/compute/types.hpp"
 
@@ -22,7 +23,7 @@ class alignas(64) PriorityQueue {
     static constexpr uint32_t ELEMENT_OFFSET = 7;
 
 public:
-    PriorityQueue() : size_(0), cap_(0), weights_(nullptr), elements_(nullptr), raw_w_(nullptr), raw_e_(nullptr) {}
+    PriorityQueue() : size_(0), cap_(0), weights_(nullptr), elements_(nullptr), raw_w_(nullptr), raw_e_(nullptr), overflowed_(false) {}
     
     ~PriorityQueue() { 
         if (raw_w_) std::free(raw_w_); 
@@ -32,23 +33,44 @@ public:
     PriorityQueue(const PriorityQueue&) = delete;
     PriorityQueue& operator=(const PriorityQueue&) = delete;
 
-    void reserve(size_t cap) {
-        if (cap <= cap_) return;
-        if (raw_w_) std::free(raw_w_);
-        if (raw_e_) std::free(raw_e_);
-
-        cap_ = (cap + 31) & ~31;
-        raw_w_ = static_cast<Weight*>(std::aligned_alloc(64, (cap_ + WEIGHT_OFFSET + 64) * sizeof(Weight)));
-        raw_e_ = static_cast<traffic::PQElement*>(std::aligned_alloc(64, (cap_ + ELEMENT_OFFSET + 64) * sizeof(traffic::PQElement)));
-        
+    bool reserve(size_t cap) {
+        if (cap <= cap_) return true;
+        constexpr size_t kMaxCapacity = std::numeric_limits<uint32_t>::max() - 31ull;
+        if (cap > kMaxCapacity) return false;
+        const size_t new_cap_size = (cap + 31) & ~size_t{31};
+        const size_t weight_entries = new_cap_size + WEIGHT_OFFSET + 64;
+        const size_t element_entries = new_cap_size + ELEMENT_OFFSET + 64;
+        const size_t weight_bytes =
+            (weight_entries * sizeof(Weight) + 63) & ~size_t{63};
+        const size_t element_bytes =
+            (element_entries * sizeof(traffic::PQElement) + 63) & ~size_t{63};
+        auto *new_raw_w = static_cast<Weight*>(
+            std::aligned_alloc(64, weight_bytes));
+        auto *new_raw_e = static_cast<traffic::PQElement*>(
+            std::aligned_alloc(64, element_bytes));
+        if (!new_raw_w || !new_raw_e) {
+            std::free(new_raw_w);
+            std::free(new_raw_e);
+            return false;
+        }
+        const uint32_t old_size = size_;
+        std::memset(new_raw_w, 0xFF, weight_bytes);
+        if (old_size > 0) {
+            std::memcpy(new_raw_w + WEIGHT_OFFSET, weights_,
+                        static_cast<size_t>(old_size) * sizeof(Weight));
+            std::memcpy(new_raw_e + ELEMENT_OFFSET, elements_,
+                        static_cast<size_t>(old_size) * sizeof(traffic::PQElement));
+        }
+        std::free(raw_w_);
+        std::free(raw_e_);
+        cap_ = static_cast<uint32_t>(new_cap_size);
+        raw_w_ = new_raw_w;
+        raw_e_ = new_raw_e;
         weights_ = raw_w_ + WEIGHT_OFFSET;
         elements_ = raw_e_ + ELEMENT_OFFSET;
-        
-        // O(N) заполнение бесконечностями ТОЛЬКО один раз при старте
-        if (raw_w_) {
-            std::memset(raw_w_, 0xFF, (cap_ + WEIGHT_OFFSET + 64) * sizeof(Weight));
-        }
-        size_ = 0;
+        size_ = old_size;
+        overflowed_ = false;
+        return true;
     }
 
     inline void clear() noexcept {
@@ -57,9 +79,14 @@ public:
             std::memset(weights_, 0xFF, size_ * sizeof(Weight));
             size_ = 0;
         }
+        overflowed_ = false;
     }
 
-    inline void push(traffic::PQElement el) noexcept {
+    inline bool push(traffic::PQElement el) noexcept {
+        if (size_ >= cap_) {
+            overflowed_ = true;
+            return false;
+        }
         uint32_t idx = size_++;
         while (idx > 0) {
             uint32_t p = (idx - 1) >> 3;
@@ -70,6 +97,7 @@ public:
         }
         weights_[idx] = el.weight; 
         elements_[idx] = el;
+        return true;
     }
 
     inline traffic::PQElement pop() noexcept {
@@ -119,6 +147,7 @@ public:
 
     [[nodiscard]] inline bool empty() const noexcept { return size_ == 0; }
     [[nodiscard]] inline size_t size() const noexcept { return size_; }
+    [[nodiscard]] inline bool overflowed() const noexcept { return overflowed_; }
 
 private:
     uint32_t size_, cap_;
@@ -126,6 +155,7 @@ private:
     traffic::PQElement* elements_;
     Weight* raw_w_;
     traffic::PQElement* raw_e_;
+    bool overflowed_;
 };
 
 } // namespace traffic::router

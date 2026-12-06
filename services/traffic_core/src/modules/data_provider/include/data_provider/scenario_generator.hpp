@@ -306,11 +306,12 @@ public:
       AgentPool &pool, uint32_t count, uint32_t max_edges, uint16_t default_asf,
       std::vector<traffic::common::net::RouteRequest> &initial_requests,
       HubScenarioManager *hub_mgr = nullptr, uint32_t sim_time_sec = 0,
-      const std::vector<double> &wp_probs = {0.90, 0.05, 0.03, 0.02}) {
+      const std::vector<double> &wp_probs = {0.90, 0.05, 0.03, 0.02},
+      uint32_t seed = 0xC0FFEEu) {
     pool.Allocate(count);
     initial_requests.reserve(count);
 
-    static std::mt19937 gen{std::random_device{}()};
+    std::mt19937 gen(seed);
     std::discrete_distribution<int> wp_dist(wp_probs.begin(), wp_probs.end());
 
     uint32_t active_count = count;

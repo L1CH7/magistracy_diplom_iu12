@@ -1,15 +1,56 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
 #include "agent_pool.hpp"
 #include "common/graph_types.hpp"
+#include "common/hyperbolic_cost.hpp"
 #include "physics_context.hpp"
 #include "route_arena.hpp"
 
 namespace traffic::data_provider {
+
+/**
+ * @brief Вычисляет скорость ребра из общего clipped-Davidson времени tau.
+ *
+ * Для времени движения используется `ComputeHyperbolicTravelTime` с t_free_base
+ * и фактической нагрузкой. Постоянный штраф манёвра CSR не является скоростью
+ * сегмента. Жёсткая проверка jam_capacity выполняется отдельно в переходах.
+ */
+[[nodiscard]] inline float ComputeHyperbolicEdgeSpeed(
+    traffic::EdgeID edge_id, const PhysicsContext &ctx, float length_m) noexcept {
+  const float safe_length =
+      (std::isfinite(length_m) && length_m >= 0.1f) ? length_m : 0.1f;
+  const auto *attrs = ctx.edge_attributes ? &ctx.edge_attributes[edge_id] : nullptr;
+
+  float free_time_sec = 0.0f;
+  if (attrs && std::isfinite(attrs->t_free_base) && attrs->t_free_base > 0.0f) {
+    free_time_sec = attrs->t_free_base;
+  } else {
+    free_time_sec = safe_length / 15.0f;
+  }
+
+  float occupancy = 0.0f;
+  if (ctx.live_volumes) {
+    occupancy = static_cast<float>(ctx.live_volumes[edge_id]) *
+                static_cast<float>(std::max<uint16_t>(1, ctx.asf));
+  }
+
+  float tau = free_time_sec;
+  if (attrs) {
+    tau = static_cast<float>(traffic::physics::ComputeHyperbolicTravelTime(
+        occupancy, free_time_sec, attrs->visual_capacity, attrs->jam_capacity,
+        traffic::physics::DavidsonJByClass(attrs->highway_class)));
+  }
+  if (!std::isfinite(tau) || tau <= 0.0f) {
+    return 0.0f;
+  }
+  const float speed = safe_length / tau;
+  return (std::isfinite(speed) && speed > 0.0f) ? speed : 0.0f;
+}
 
 /**
  * @brief Подсистема противодействия заторам и дедлокам (Deadlock & Queue
@@ -43,24 +84,11 @@ public:
         continue;
       }
 
-      float v_virt = ctx.min_virtual_speed_mps;
-      if (ctx.edge_attributes && ctx.live_volumes) {
-        traffic::EdgeID curr_edge = pool_.current_edge[agent_idx];
-        uint32_t vis_cap = ctx.edge_attributes[curr_edge].visual_capacity;
-        uint32_t live_vol = ctx.live_volumes[curr_edge];
-        float w = ctx.edge_attributes[curr_edge].t_free_base;
-        float len = (ctx.edge_lengths_m)
-                        ? ctx.edge_lengths_m[curr_edge]
-                        : (1.0f / pool_.inv_edge_length_m[agent_idx]);
-        if (w < 0.001f)
-          w = 0.001f;
-        float v_free = len / w;
-        float C_vis = std::max<float>(1.0f, static_cast<float>(vis_cap));
-        float v_bpr = (live_vol > vis_cap)
-                          ? v_free * (C_vis / static_cast<float>(live_vol))
-                          : v_free;
-        v_virt = std::max<float>(1.3f, v_bpr);
-      }
+      traffic::EdgeID curr_edge = pool_.current_edge[agent_idx];
+      const float curr_len = (ctx.edge_lengths_m)
+                                   ? ctx.edge_lengths_m[curr_edge]
+                                   : (1.0f / pool_.inv_edge_length_m[agent_idx]);
+      float v_virt = ComputeHyperbolicEdgeSpeed(curr_edge, ctx, curr_len);
       pool_.velocity_mps[agent_idx] = v_virt;
       pool_.pos_meters[agent_idx] += v_virt * dt;
 
@@ -92,12 +120,9 @@ public:
           if (load_ratio_next <= ctx.meso_jam_threshold_pct) {
             // Ребро рассосалось! Агент возвращается из виртуального буфера на
             // физическое ребро
-            traffic::EdgeID old_edge = pool_.current_edge[agent_idx];
-            if (ctx.live_volumes && ctx.live_volumes[old_edge] > 0) {
-              ctx.live_volumes[old_edge]--;
-            }
-
+            // Старое ребро уже освобождено при входе в буфер; повторное списание запрещено.
             pool_.status[agent_idx] = AgentStatus::ACTIVE_FREE_FLOW;
+            pool_.in_queue[agent_idx] = 0;
             pool_.spillback_start_time_sec[agent_idx] = 0;
             pool_.route_progress_idx[agent_idx] = next_idx;
             pool_.current_edge[agent_idx] = next_edge;
@@ -105,8 +130,21 @@ public:
             pool_.edge_enter_time_sec[agent_idx] = ctx.current_time_sec;
             pool_.virtual_buffer_edges_count[agent_idx]++;
 
+            const float next_len = std::max(0.1f, ctx.edge_lengths_m
+                ? ctx.edge_lengths_m[next_edge]
+                : (ctx.edge_attributes ? ctx.edge_attributes[next_edge].length_m : edge_len));
+            pool_.inv_edge_length_m[agent_idx] = 1.0f / next_len;
+            pool_.velocity_mps[agent_idx] =
+                ComputeHyperbolicEdgeSpeed(next_edge, ctx, next_len);
+            if (pool_.next_waypoint_idx[agent_idx] < pool_.total_waypoints[agent_idx] &&
+                next_edge == pool_.waypoints[agent_idx][pool_.next_waypoint_idx[agent_idx]]) {
+              ++pool_.next_waypoint_idx[agent_idx];
+            }
             if (ctx.live_volumes) {
-              ctx.live_volumes[next_edge]++;
+              ++ctx.live_volumes[next_edge];
+              if (ctx.max_volumes) {
+                ctx.max_volumes[next_edge] = std::max(ctx.max_volumes[next_edge], ctx.live_volumes[next_edge]);
+              }
             }
 
             pool_.virtual_buffer_queue[vb_idx] =
@@ -122,6 +160,10 @@ public:
             pool_.pos_meters[agent_idx] = 0.0f;
             pool_.edge_enter_time_sec[agent_idx] = ctx.current_time_sec;
             pool_.virtual_buffer_edges_count[agent_idx]++;
+            if (pool_.next_waypoint_idx[agent_idx] < pool_.total_waypoints[agent_idx] &&
+                next_edge == pool_.waypoints[agent_idx][pool_.next_waypoint_idx[agent_idx]]) {
+              ++pool_.next_waypoint_idx[agent_idx];
+            }
 
             float next_len =
                 (ctx.edge_lengths_m) ? ctx.edge_lengths_m[next_edge] : 100.0f;
@@ -132,6 +174,9 @@ public:
         } else {
           // Финиш маршрута в виртуальном буфере
           pool_.status[agent_idx] = AgentStatus::INACTIVE;
+          pool_.is_waiting_route[agent_idx] = 0;
+          pool_.in_queue[agent_idx] = 0;
+          pool_.velocity_mps[agent_idx] = 0.0f;
           pool_.pos_meters[agent_idx] = 0.0f;
           pool_.virtual_buffer_edges_count[agent_idx]++;
           if (ctx.completed_agents_out) {
@@ -152,8 +197,7 @@ public:
       uint32_t agent_idx = pool_.spillback_wait_queue[sb_idx];
 
       if (pool_.status[agent_idx] != AgentStatus::ACTIVE_QUEUE) {
-        pool_.spillback_wait_queue[sb_idx] = pool_.spillback_wait_queue.back();
-        pool_.spillback_wait_queue.pop_back();
+        (void)pool_.RemoveSpillbackWait(agent_idx);
         continue;
       }
 
@@ -199,8 +243,7 @@ public:
           }
         }
 
-        pool_.spillback_wait_queue[sb_idx] = pool_.spillback_wait_queue.back();
-        pool_.spillback_wait_queue.pop_back();
+        (void)pool_.RemoveSpillbackWait(agent_idx);
         continue;
       }
       sb_idx++;

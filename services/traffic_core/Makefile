@@ -1,4 +1,4 @@
-.PHONY: build build-builder run-builder test-integration test-functional algorithms-comparison multithreading-comparison
+.PHONY: build build-builder run-builder test-integration test-functional algorithms-comparison multithreading-comparison simulation-benchmark simulation-benchmark-suite
 
 # Параметры хранения данных
 DATA_VOLUME ?= traffic_data
@@ -80,8 +80,16 @@ multithreading-comparison: build-builder
 			--data /app/data \
 			--out /app/benchmarks/traffic-core/stats/multithreading_results.csv
 
-
 simulation-benchmark: build-builder
-	docker run --rm --init --network host \
-		-v $(DATA_VOLUME):/app/data \
+	docker run --rm --init --network none \
+		-v $(DATA_VOLUME):/app/data:ro \
+		-v $(shell realpath ../..)/configs:/app/configs:ro \
 		$(BUILDER_IMAGE) /app/services/traffic_core/build/simulation_benchmark $(ARGS)
+
+# Нативная серия; CONFIG/PYTHON/ARGS можно переопределить снаружи.
+SUITE_CONFIG ?= ../../benchmarks/traffic-core/configs/oracle_compare.toml
+PYTHON ?= python3
+
+simulation-benchmark-suite:
+	$(PYTHON) ../../benchmarks/traffic-core/run_policy_suite.py \
+		--config "$(SUITE_CONFIG)" $(ARGS)

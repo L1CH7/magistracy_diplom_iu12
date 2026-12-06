@@ -7,13 +7,13 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y \
     cmake \
     git \
-    curl \
     ninja-build \
     libnuma-dev \
     libpqxx-dev \
     libboost-dev \
     libzmq3-dev \
     cppzmq-dev \
+    libtomlplusplus-dev \
     postgresql-server-dev-all \
     ccache \
     && rm -rf /var/lib/apt/lists/*
