@@ -52,6 +52,8 @@ struct PhysicsContext
     const uint32_t * edge_gate_capacities = nullptr;
     size_t edge_gate_capacities_count = 0;
     double * lane_credit = nullptr;
+    double * lane_credit_last_time = nullptr;
+    double lane_credit_now = 0.0;
     bool single_fifo_ignore_lanes = false;
 
     // Precomputed per-edge physical lengths in meters, indexed by EdgeID.
