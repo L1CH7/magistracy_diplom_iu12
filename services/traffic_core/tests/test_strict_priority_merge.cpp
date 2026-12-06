@@ -1,6 +1,14 @@
 #include "core/traffic_engine.hpp"
 namespace traffic::core { double ComputeWardropRelativeGap(); double ComputeWardropRelativeGapPos(); }
 #include "core/demand_tape.hpp"
+#include <csignal>
+
+namespace {
+std::atomic<bool> g_ckpt_sig_stop{false};
+void CkptSignalHandler(int) {
+  g_ckpt_sig_stop.store(true, std::memory_order_relaxed);
+}
+}  // namespace
 namespace traffic::core {
 extern std::vector<float> g_completed_trip_sec;
 extern double g_completed_tkin_sum;
@@ -2436,14 +2444,48 @@ void TestKazanD1Run(uint32_t max_steps, const std::string &out_json) {
       : ((tape_env && std::filesystem::path(tape_env).filename().string().find("d100") != std::string::npos) ? 2780000U : 27800U);
   eng->SpawnAgents(pool_n, 1U);
 
+  const char* ckpt_dir_env = std::getenv("TRAFFIC_CKPT_DIR");
+  const std::string ckpt_dir = (ckpt_dir_env && *ckpt_dir_env) ? std::string(ckpt_dir_env) : std::string();
+  const char* ckpt_int_env = std::getenv("TRAFFIC_CKPT_INTERVAL");
+  const uint32_t ckpt_interval = (ckpt_int_env && std::atoi(ckpt_int_env) > 0) ? static_cast<uint32_t>(std::atoi(ckpt_int_env)) : 1800U;
+  const char* ckpt_res_env = std::getenv("TRAFFIC_CKPT_RESUME");
+  if (!ckpt_dir.empty()) {
+    std::filesystem::create_directories(ckpt_dir);
+    std::signal(SIGTERM, CkptSignalHandler);
+    std::signal(SIGINT, CkptSignalHandler);
+  }
+
   const auto t0 = std::chrono::steady_clock::now();
   uint32_t step = 0U;
-  uint32_t prev_finished = 0U;
+  if (ckpt_res_env && *ckpt_res_env) {
+    if (!eng->LoadCheckpoint(ckpt_res_env, step)) {
+      throw std::runtime_error(std::string("Failed to load checkpoint: ") + ckpt_res_env);
+    }
+    std::cout << "[ckpt] Resumed from " << ckpt_res_env << " at step=" << step << "\n" << std::flush;
+  }
+  uint32_t prev_finished = eng->GetTotalCompletedRoutes();
   uint32_t no_progress_steps = 0U;
   const bool no_tape_mode = (no_tape_env && std::string(no_tape_env) == "1");
   while (step < max_steps && (no_tape_mode || eng->GetTotalCompletedRoutes() < pool_n)) {
     eng->Step(1.0f);
     ++step;
+    if (!ckpt_dir.empty() && (g_ckpt_sig_stop.load(std::memory_order_relaxed) || (ckpt_interval > 0U && step % ckpt_interval == 0U))) {
+      const std::string tmp_path = ckpt_dir + "/ckpt.tmp";
+      const std::string latest_path = ckpt_dir + "/ckpt_latest.bin";
+      const std::string prev_path = ckpt_dir + "/ckpt_prev.bin";
+      if (eng->SaveCheckpoint(tmp_path, step)) {
+        std::error_code ec;
+        if (std::filesystem::exists(latest_path, ec)) {
+          std::filesystem::rename(latest_path, prev_path, ec);
+        }
+        std::filesystem::rename(tmp_path, latest_path, ec);
+        std::cout << "[ckpt] Saved " << latest_path << " at step=" << step << "\n" << std::flush;
+      }
+      if (g_ckpt_sig_stop.load(std::memory_order_relaxed)) {
+        std::cout << "[ckpt] Graceful stop on signal at step=" << step << "\n" << std::flush;
+        break;
+      }
+    }
     const uint32_t cur_fin = eng->GetTotalCompletedRoutes();
     if (cur_fin == prev_finished) {
       ++no_progress_steps;

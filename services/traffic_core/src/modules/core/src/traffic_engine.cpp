@@ -5015,4 +5015,344 @@ void TrafficEngine::GuidedPibtYieldOnS1(
 double ComputeWardropRelativeGap() { return ComputeWardropGapImpl(); }
 double ComputeWardropRelativeGapPos() { return g_online_dual.last_gap_pos; }
 
+namespace {
+struct CheckpointHeader {
+  uint64_t magic;
+  uint32_t version;
+  uint32_t max_route_path;
+  uint32_t num_buckets;
+  uint32_t n_edges;
+  uint32_t n_agents;
+  uint32_t step;
+  float current_sim_time;
+  uint64_t demand_tape_loaded_events;
+  uint64_t demand_tape_tape_index;
+};
+
+constexpr uint64_t kCkptMagic = 0x434B505454524146ULL;
+constexpr uint32_t kCkptVersion = 1U;
+
+template <typename T>
+bool WritePod(FILE* f, const T& val) {
+  return std::fwrite(&val, sizeof(T), 1, f) == 1;
+}
+
+template <typename T>
+bool ReadPod(FILE* f, T& val) {
+  return std::fread(&val, sizeof(T), 1, f) == 1;
+}
+
+template <typename T>
+bool WriteVec(FILE* f, const std::vector<T>& v) {
+  const uint64_t sz = static_cast<uint64_t>(v.size());
+  if (!WritePod(f, sz)) return false;
+  if (sz > 0) {
+    return std::fwrite(v.data(), sizeof(T), sz, f) == sz;
+  }
+  return true;
+}
+
+template <typename T>
+bool ReadVec(FILE* f, std::vector<T>& v) {
+  uint64_t sz = 0;
+  if (!ReadPod(f, sz)) return false;
+  v.resize(static_cast<size_t>(sz));
+  if (sz > 0) {
+    return std::fread(v.data(), sizeof(T), sz, f) == sz;
+  }
+  return true;
+}
+}  // namespace
+
+bool TrafficEngine::SaveCheckpoint(const std::string& path, uint32_t step) const {
+  FILE* f = std::fopen(path.c_str(), "wb");
+  if (!f) return false;
+
+  const uint32_t n_edges = static_cast<uint32_t>(live_edge_volumes_.size());
+  CheckpointHeader hdr{};
+  hdr.magic = kCkptMagic;
+  hdr.version = kCkptVersion;
+#ifdef TRAFFIC_MAX_ROUTE_PATH
+  hdr.max_route_path = static_cast<uint32_t>(TRAFFIC_MAX_ROUTE_PATH);
+#else
+  hdr.max_route_path = 0U;
+#endif
+#ifdef TRAFFIC_NUM_BUCKETS
+  hdr.num_buckets = static_cast<uint32_t>(TRAFFIC_NUM_BUCKETS);
+#else
+  hdr.num_buckets = 0U;
+#endif
+  hdr.n_edges = n_edges;
+  hdr.n_agents = num_agents_;
+  hdr.step = step;
+  hdr.current_sim_time = current_sim_time_;
+  hdr.demand_tape_loaded_events = demand_tape_loaded_events_;
+  hdr.demand_tape_tape_index = static_cast<uint64_t>(demand_tape_tape_index_);
+
+  bool ok = WritePod(f, hdr);
+  ok = ok && WritePod(f, total_completed_routes_);
+  ok = ok && WritePod(f, completed_travel_time_sec_);
+  ok = ok && WritePod(f, completed_travel_time_sq_sec2_);
+  ok = ok && WritePod(f, completed_travel_time_count_);
+  ok = ok && WritePod(f, completed_demand_time_sec_);
+  ok = ok && WritePod(f, completed_external_wait_sec_);
+  ok = ok && WritePod(f, requested_trips_);
+  ok = ok && WritePod(f, teleported_jam_count_);
+  ok = ok && WritePod(f, mfd_pi_integral_);
+  ok = ok && WritePod(f, last_mpr_tick_sim_sec_);
+  ok = ok && WritePod(f, route_epoch_floor_);
+  ok = ok && WritePod(f, last_respawn_idx_);
+  ok = ok && WritePod(f, demand_tape_due_events_);
+  ok = ok && WritePod(f, demand_tape_dispatched_events_);
+  ok = ok && WritePod(f, demand_tape_pending_events_);
+  ok = ok && WritePod(f, g_scc_detected.load());
+  ok = ok && WritePod(f, g_yield_success.load());
+  ok = ok && WritePod(f, g_enroute_detour.load());
+  ok = ok && WritePod(f, g_yield_no_free_exit.load());
+  ok = ok && WritePod(f, g_yield_no_merge.load());
+  ok = ok && WritePod(f, g_spawn_rerouted.load());
+
+  ok = ok && WriteVec(f, trip_free_flow_sec_);
+  ok = ok && WriteVec(f, trip_planned_sec_);
+  ok = ok && WriteVec(f, trip_spawn_sim_time_);
+  ok = ok && WriteVec(f, trip_request_sim_time_);
+  ok = ok && WriteVec(f, trip_requested_);
+  ok = ok && WriteVec(f, trip_finished_);
+  ok = ok && WriteVec(f, trip_started_);
+  ok = ok && WriteVec(f, waiting_admission_);
+  ok = ok && WriteVec(f, admission_queue_);
+  ok = ok && WriteVec(f, lane_credit_buf_);
+  ok = ok && WriteVec(f, lane_credit_last_time_);
+  ok = ok && WriteVec(f, trip_priority_meta_);
+  ok = ok && WriteVec(f, trip_epoch_);
+  ok = ok && WriteVec(f, demand_tape_agent_next_);
+  ok = ok && WriteVec(f, demand_tape_nonempty_agents_);
+
+  const uint64_t backlog_sz = static_cast<uint64_t>(demand_tape_backlog_.size());
+  ok = ok && WritePod(f, backlog_sz);
+  for (uint64_t i = 0; i < backlog_sz && ok; ++i) {
+    const uint64_t dq_sz = static_cast<uint64_t>(demand_tape_backlog_[i].size());
+    ok = ok && WritePod(f, dq_sz);
+    for (size_t val : demand_tape_backlog_[i]) {
+      ok = ok && WritePod(f, val);
+    }
+  }
+
+  ok = ok && WriteVec(f, live_edge_volumes_);
+  ok = ok && WriteVec(f, max_live_volumes_);
+  for (uint32_t e = 0; e < n_edges && ok; ++e) {
+    const uint32_t qv = queue_edge_volumes_ ? queue_edge_volumes_[e].load(std::memory_order_relaxed) : 0U;
+    ok = ok && WritePod(f, qv);
+  }
+
+  // AgentPool
+  ok = ok && WriteVec(f, agent_pool_.pos_meters);
+  ok = ok && WriteVec(f, agent_pool_.velocity_mps);
+  ok = ok && WriteVec(f, agent_pool_.inv_edge_length_m);
+  ok = ok && WriteVec(f, agent_pool_.current_edge);
+  ok = ok && WriteVec(f, agent_pool_.route_progress_idx);
+  ok = ok && WriteVec(f, agent_pool_.edge_enter_time_sec);
+  ok = ok && WriteVec(f, agent_pool_.waypoints);
+  ok = ok && WriteVec(f, agent_pool_.total_waypoints);
+  ok = ok && WriteVec(f, agent_pool_.next_waypoint_idx);
+  ok = ok && WriteVec(f, agent_pool_.status);
+  ok = ok && WriteVec(f, agent_pool_.is_waiting_route);
+  ok = ok && WriteVec(f, agent_pool_.in_queue);
+  ok = ok && WriteVec(f, agent_pool_.route_epoch);
+  ok = ok && WriteVec(f, agent_pool_.home_edge);
+  ok = ok && WriteVec(f, agent_pool_.work_edge);
+  ok = ok && WriteVec(f, agent_pool_.population_type);
+  ok = ok && WriteVec(f, agent_pool_.schedule_offset_sec);
+  ok = ok && WriteVec(f, agent_pool_.spillback_start_time_sec);
+  ok = ok && WriteVec(f, agent_pool_.virtual_buffer_entry_time_sec);
+  ok = ok && WriteVec(f, agent_pool_.virtual_buffer_edges_count);
+  ok = ok && WriteVec(f, agent_pool_.spillback_wait_queue);
+  ok = ok && WriteVec(f, agent_pool_.spillback_wait_position);
+  ok = ok && WriteVec(f, agent_pool_.virtual_buffer_queue);
+  ok = ok && WriteVec(f, agent_pool_.cap_hold_queue);
+  ok = ok && WriteVec(f, agent_pool_.cap_hold_edge);
+  ok = ok && WriteVec(f, agent_pool_.cap_hold_source_edge);
+  ok = ok && WriteVec(f, agent_pool_.cap_hold_route_inserted);
+  ok = ok && WriteVec(f, agent_pool_.cap_hold_entry_time_sec);
+  ok = ok && WriteVec(f, agent_pool_.transition_queue);
+
+  // RouteArena
+  ok = ok && WriteVec(f, route_arena_.flat_edges);
+  ok = ok && WriteVec(f, route_arena_.flat_etas_sec);
+  ok = ok && WriteVec(f, route_arena_.flat_exit_sec);
+  ok = ok && WriteVec(f, route_arena_.agent_spans);
+  for (size_t b = 0; b < 12 && ok; ++b) {
+    ok = ok && WriteVec(f, route_arena_.free_lists_[b]);
+  }
+
+  // OnlineDual weights
+  ok = ok && WritePod(f, g_online_dual.cch_epoch);
+  ok = ok && WriteVec(f, g_online_dual.weights);
+
+  if (ok) {
+    ok = (std::fflush(f) == 0);
+    if (ok) {
+      ::fsync(fileno(f));
+    }
+  }
+  std::fclose(f);
+  return ok;
+}
+
+bool TrafficEngine::LoadCheckpoint(const std::string& path, uint32_t& out_step) {
+  FILE* f = std::fopen(path.c_str(), "rb");
+  if (!f) return false;
+
+  CheckpointHeader hdr{};
+  if (!ReadPod(f, hdr) || hdr.magic != kCkptMagic || hdr.version != kCkptVersion) {
+    std::fclose(f);
+    return false;
+  }
+#ifdef TRAFFIC_MAX_ROUTE_PATH
+  if (hdr.max_route_path != static_cast<uint32_t>(TRAFFIC_MAX_ROUTE_PATH)) {
+    std::fclose(f);
+    return false;
+  }
+#endif
+#ifdef TRAFFIC_NUM_BUCKETS
+  if (hdr.num_buckets != static_cast<uint32_t>(TRAFFIC_NUM_BUCKETS)) {
+    std::fclose(f);
+    return false;
+  }
+#endif
+  if (hdr.n_edges != live_edge_volumes_.size() || hdr.n_agents != num_agents_) {
+    std::fclose(f);
+    return false;
+  }
+
+  out_step = hdr.step;
+  current_sim_time_ = hdr.current_sim_time;
+  demand_tape_loaded_events_ = hdr.demand_tape_loaded_events;
+  demand_tape_tape_index_ = static_cast<size_t>(hdr.demand_tape_tape_index);
+
+  uint64_t v_scc = 0, v_yok = 0, v_enr = 0, v_ynf = 0, v_ynm = 0, v_scr = 0;
+  bool ok = true;
+  ok = ok && ReadPod(f, total_completed_routes_);
+  ok = ok && ReadPod(f, completed_travel_time_sec_);
+  ok = ok && ReadPod(f, completed_travel_time_sq_sec2_);
+  ok = ok && ReadPod(f, completed_travel_time_count_);
+  ok = ok && ReadPod(f, completed_demand_time_sec_);
+  ok = ok && ReadPod(f, completed_external_wait_sec_);
+  ok = ok && ReadPod(f, requested_trips_);
+  ok = ok && ReadPod(f, teleported_jam_count_);
+  ok = ok && ReadPod(f, mfd_pi_integral_);
+  ok = ok && ReadPod(f, last_mpr_tick_sim_sec_);
+  ok = ok && ReadPod(f, route_epoch_floor_);
+  ok = ok && ReadPod(f, last_respawn_idx_);
+  ok = ok && ReadPod(f, demand_tape_due_events_);
+  ok = ok && ReadPod(f, demand_tape_dispatched_events_);
+  ok = ok && ReadPod(f, demand_tape_pending_events_);
+  ok = ok && ReadPod(f, v_scc);
+  ok = ok && ReadPod(f, v_yok);
+  ok = ok && ReadPod(f, v_enr);
+  ok = ok && ReadPod(f, v_ynf);
+  ok = ok && ReadPod(f, v_ynm);
+  ok = ok && ReadPod(f, v_scr);
+  if (ok) {
+    g_scc_detected.store(v_scc);
+    g_yield_success.store(v_yok);
+    g_enroute_detour.store(v_enr);
+    g_yield_no_free_exit.store(v_ynf);
+    g_yield_no_merge.store(v_ynm);
+    g_spawn_rerouted.store(v_scr);
+  }
+
+  ok = ok && ReadVec(f, trip_free_flow_sec_);
+  ok = ok && ReadVec(f, trip_planned_sec_);
+  ok = ok && ReadVec(f, trip_spawn_sim_time_);
+  ok = ok && ReadVec(f, trip_request_sim_time_);
+  ok = ok && ReadVec(f, trip_requested_);
+  ok = ok && ReadVec(f, trip_finished_);
+  ok = ok && ReadVec(f, trip_started_);
+  ok = ok && ReadVec(f, waiting_admission_);
+  ok = ok && ReadVec(f, admission_queue_);
+  ok = ok && ReadVec(f, lane_credit_buf_);
+  ok = ok && ReadVec(f, lane_credit_last_time_);
+  ok = ok && ReadVec(f, trip_priority_meta_);
+  ok = ok && ReadVec(f, trip_epoch_);
+  ok = ok && ReadVec(f, demand_tape_agent_next_);
+  ok = ok && ReadVec(f, demand_tape_nonempty_agents_);
+
+  uint64_t backlog_sz = 0;
+  ok = ok && ReadPod(f, backlog_sz);
+  if (ok) {
+    demand_tape_backlog_.resize(static_cast<size_t>(backlog_sz));
+    for (uint64_t i = 0; i < backlog_sz && ok; ++i) {
+      demand_tape_backlog_[i].clear();
+      uint64_t dq_sz = 0;
+      ok = ok && ReadPod(f, dq_sz);
+      for (uint64_t j = 0; j < dq_sz && ok; ++j) {
+        size_t val = 0;
+        ok = ok && ReadPod(f, val);
+        demand_tape_backlog_[i].push_back(val);
+      }
+    }
+  }
+
+  ok = ok && ReadVec(f, live_edge_volumes_);
+  ok = ok && ReadVec(f, max_live_volumes_);
+  for (uint32_t e = 0; e < hdr.n_edges && ok; ++e) {
+    uint32_t qv = 0;
+    ok = ok && ReadPod(f, qv);
+    if (queue_edge_volumes_) {
+      queue_edge_volumes_[e].store(qv, std::memory_order_relaxed);
+    }
+  }
+
+  // AgentPool
+  ok = ok && ReadVec(f, agent_pool_.pos_meters);
+  ok = ok && ReadVec(f, agent_pool_.velocity_mps);
+  ok = ok && ReadVec(f, agent_pool_.inv_edge_length_m);
+  ok = ok && ReadVec(f, agent_pool_.current_edge);
+  ok = ok && ReadVec(f, agent_pool_.route_progress_idx);
+  ok = ok && ReadVec(f, agent_pool_.edge_enter_time_sec);
+  ok = ok && ReadVec(f, agent_pool_.waypoints);
+  ok = ok && ReadVec(f, agent_pool_.total_waypoints);
+  ok = ok && ReadVec(f, agent_pool_.next_waypoint_idx);
+  ok = ok && ReadVec(f, agent_pool_.status);
+  ok = ok && ReadVec(f, agent_pool_.is_waiting_route);
+  ok = ok && ReadVec(f, agent_pool_.in_queue);
+  ok = ok && ReadVec(f, agent_pool_.route_epoch);
+  ok = ok && ReadVec(f, agent_pool_.home_edge);
+  ok = ok && ReadVec(f, agent_pool_.work_edge);
+  ok = ok && ReadVec(f, agent_pool_.population_type);
+  ok = ok && ReadVec(f, agent_pool_.schedule_offset_sec);
+  ok = ok && ReadVec(f, agent_pool_.spillback_start_time_sec);
+  ok = ok && ReadVec(f, agent_pool_.virtual_buffer_entry_time_sec);
+  ok = ok && ReadVec(f, agent_pool_.virtual_buffer_edges_count);
+  ok = ok && ReadVec(f, agent_pool_.spillback_wait_queue);
+  ok = ok && ReadVec(f, agent_pool_.spillback_wait_position);
+  ok = ok && ReadVec(f, agent_pool_.virtual_buffer_queue);
+  ok = ok && ReadVec(f, agent_pool_.cap_hold_queue);
+  ok = ok && ReadVec(f, agent_pool_.cap_hold_edge);
+  ok = ok && ReadVec(f, agent_pool_.cap_hold_source_edge);
+  ok = ok && ReadVec(f, agent_pool_.cap_hold_route_inserted);
+  ok = ok && ReadVec(f, agent_pool_.cap_hold_entry_time_sec);
+  ok = ok && ReadVec(f, agent_pool_.transition_queue);
+
+  // RouteArena
+  ok = ok && ReadVec(f, route_arena_.flat_edges);
+  ok = ok && ReadVec(f, route_arena_.flat_etas_sec);
+  ok = ok && ReadVec(f, route_arena_.flat_exit_sec);
+  ok = ok && ReadVec(f, route_arena_.agent_spans);
+  for (size_t b = 0; b < 12 && ok; ++b) {
+    ok = ok && ReadVec(f, route_arena_.free_lists_[b]);
+  }
+
+  // OnlineDual weights
+  ok = ok && ReadPod(f, g_online_dual.cch_epoch);
+  ok = ok && ReadVec(f, g_online_dual.weights);
+
+  std::fclose(f);
+  if (ok) {
+    g_online_dual.last_update_t = -1e9;
+  }
+  return ok;
+}
+
 } // namespace traffic::core

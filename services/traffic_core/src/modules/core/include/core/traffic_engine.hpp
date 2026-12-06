@@ -293,6 +293,9 @@ public:
     bool IsBPREnabled() const noexcept;
     bool IsProfilingEnabled() const noexcept;
 
+    bool SaveCheckpoint(const std::string& path, uint32_t step) const;
+    bool LoadCheckpoint(const std::string& path, uint32_t& out_step);
+
     void UpdateTelemetry();
     void SetTelemetryWorker( class TelemetryWorker * worker ) { telemetry_worker_ = worker; }
 
