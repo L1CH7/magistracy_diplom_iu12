@@ -46,6 +46,9 @@ struct OnlineDualController {
   MLDIndex mld_idx;
   bool use_cch = false;
   bool cch_built = false;
+  std::vector<uint32_t> divert_cnt;
+  std::vector<double> q_eff_vec;
+  std::vector<double> max_q_age_vec;
   traffic::router::CchElimTreeRouter cch_router;
   std::vector<traffic::router::CchElimTreeRouter::QueryWorkspace> cch_wss;
   std::vector<uint32_t> cch_offsets, cch_targets, cch_wt_cs;
@@ -285,6 +288,25 @@ struct OnlineDualController {
     }
     if (ctx.current_time_sec - last_update_t >= dt - 1e-9) {
       last_update_t = ctx.current_time_sec;
+      static const bool kirchhoff_split = []() {
+        const char* k = std::getenv("TRAFFIC_KIRCHHOFF_SPLIT");
+        return k && std::string(k) == "1";
+      }();
+      static thread_local std::vector<uint32_t> target_active_in;
+      if (kirchhoff_split && ctx.graph_view != nullptr) {
+        if (target_active_in.size() != n_edges) target_active_in.assign(n_edges, 0);
+        else std::fill(target_active_in.begin(), target_active_in.end(), 0);
+        for (uint32_t e = 0; e < n_edges; ++e) {
+          if (e < live_counts.size() && live_counts[e] > 0) {
+            const uint32_t beg = ctx.graph_view->row_ptr[e];
+            const uint32_t end = ctx.graph_view->row_ptr[e + 1];
+            for (uint32_t k = beg; k < end; ++k) {
+              const uint32_t v = ctx.graph_view->col_ind[k];
+              if (v < n_edges) ++target_active_in[v];
+            }
+          }
+        }
+      }
       for (uint32_t e = 0; e < n_edges; ++e) {
         double t_free = t_free_vec[e];
         double cap = (e < gate_caps.size()) ? std::max(1.0, static_cast<double>(gate_caps[e])) : 1.0;
@@ -308,9 +330,47 @@ struct OnlineDualController {
             const double q_vol = (ctx.queue_volumes != nullptr) ? static_cast<double>(ctx.queue_volumes[e]) : 0.0;
             weights[e] = t_free + (q_vol + occ) / q_e;
           } else if (mode == 7 || mode == 8 || mode == 17) {
-            const double q_e = static_cast<double>(std::max<uint32_t>(1u, a.lanes)) / 1.8;
+            if (e == 0) {
+              if (divert_cnt.size() != n_edges) divert_cnt.assign(n_edges, 0u);
+              else std::fill(divert_cnt.begin(), divert_cnt.end(), 0u);
+              if (q_eff_vec.size() != n_edges) q_eff_vec.assign(n_edges, 1.0);
+            }
+            double q_e = static_cast<double>(std::max<uint32_t>(1u, a.lanes)) / 1.8;
+            static const int cap_q_one = []() {
+              const char* cq = std::getenv("TRAFFIC_CAP_Q_ONE");
+              return cq ? std::atoi(cq) : 0;
+            }();
+            if (cap_q_one == 2) {
+              q_e = 1.0;
+            } else if (cap_q_one == 1) {
+              q_e = std::min(q_e, 1.0);
+            }
+            if (kirchhoff_split && ctx.graph_view != nullptr) {
+              const uint32_t beg = ctx.graph_view->row_ptr[e];
+              const uint32_t end = ctx.graph_view->row_ptr[e + 1];
+              double out_q_sum = 0.0;
+              for (uint32_t k = beg; k < end; ++k) {
+                const uint32_t v = ctx.graph_view->col_ind[k];
+                if (v < n_edges) {
+                  out_q_sum += static_cast<double>(std::max<uint32_t>(1u, ctx.edge_attributes[v].lanes)) / 1.8;
+                }
+              }
+              if (out_q_sum > 0.0) {
+                const double m_v = static_cast<double>(std::max(1u, target_active_in[e]));
+                q_e = std::max(0.05, std::min(q_e, out_q_sum / m_v));
+              }
+            }
+            if (e < q_eff_vec.size()) q_eff_vec[e] = q_e;
             const double q_vol = (ctx.queue_volumes != nullptr) ? static_cast<double>(ctx.queue_volumes[e]) : 0.0;
-            double w_t7 = t_free + (2.0 * q_vol) / q_e;
+            double d_e = q_vol / q_e;
+            static const bool head_wait_floor = []() {
+              const char* hw = std::getenv("TRAFFIC_HEAD_WAIT_FLOOR");
+              return hw && std::string(hw) == "1";
+            }();
+            if (head_wait_floor && q_vol > 0.0 && e < max_q_age_vec.size()) {
+              d_e = std::max(d_e, max_q_age_vec[e]);
+            }
+            double w_t7 = t_free + 2.0 * d_e;
             if (mode == 17) {
               if (scf_ema_w.size() != n_edges) scf_ema_w.assign(n_edges, 0.0);
               const double w_prev = scf_ema_w[e];
@@ -3625,6 +3685,24 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
       if (va && vb) {
         const auto &ma = trip_priority_meta_[a.agent];
         const auto &mb = trip_priority_meta_[b.agent];
+        static const int max_pressure_merge = []() {
+          const char* mp = std::getenv("TRAFFIC_MAX_PRESSURE_MERGE");
+          return mp ? std::atoi(mp) : 0;
+        }();
+        if (max_pressure_merge > 0 && a.kind == 1 && b.kind == 1 &&
+            a.origin < n_edges && b.origin < n_edges) {
+          if (max_pressure_merge == 2) {
+            const uint32_t qa = draft_live[a.origin];
+            const uint32_t qb = draft_live[b.origin];
+            if (qa != qb) return qa > qb;
+          } else {
+            const double pa = static_cast<double>(draft_live[a.origin]) /
+                std::max(1.0, static_cast<double>(draft_ctx.edge_attributes[a.origin].jam_capacity));
+            const double pb = static_cast<double>(draft_live[b.origin]) /
+                std::max(1.0, static_cast<double>(draft_ctx.edge_attributes[b.origin].jam_capacity));
+            if (std::abs(pa - pb) > 1e-9) return pa > pb;
+          }
+        }
         if (ma.priority_rank != mb.priority_rank) return ma.priority_rank > mb.priority_rank;
         if (ma.due_time_sec != mb.due_time_sec) return ma.due_time_sec < mb.due_time_sec;
         if (ma.demand_ordinal != mb.demand_ordinal) return ma.demand_ordinal < mb.demand_ordinal;
@@ -4074,6 +4152,127 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
         }
         uint32_t detoured_this_tick = 0;
         uint32_t checked_this_tick = 0;
+        static const int proactive_hops = []() {
+          if (const char* h = std::getenv("TRAFFIC_PROACTIVE_ENROUTE_HOPS")) {
+            if (std::string(h) == "full" || std::string(h) == "-1") return 1000000;
+            int v = std::atoi(h);
+            return v > 0 ? v : 0;
+          }
+          const char* e = std::getenv("TRAFFIC_PROACTIVE_ENROUTE");
+          if (!e) return 0;
+          if (std::string(e) == "2") return 2;
+          return std::string(e) == "1" ? 1 : 0;
+        }();
+        static const bool proactive_unlimited = []() {
+          const char* u = std::getenv("TRAFFIC_PROACTIVE_UNLIMITED");
+          return u && std::string(u) == "1";
+        }();
+        static const bool zero_thresh = []() {
+          const char* z = std::getenv("TRAFFIC_PROACTIVE_ZERO_THRESH");
+          return z && std::string(z) == "1";
+        }();
+        if (proactive_hops > 0 && g_online_dual.use_cch && g_online_dual.cch_built &&
+            g_online_dual.weights.size() >= n_edges && draft_ctx.edge_attributes != nullptr) {
+          for (const uint32_t id : active_agents_) {
+            if (!proactive_unlimited && (detoured_this_tick >= 16 || checked_this_tick >= 64)) break;
+            if (id >= n_agents || in_cyc_map[id]) continue;
+            static const bool queue_fork_reroute = []() {
+              const char* qf = std::getenv("TRAFFIC_QUEUE_FORK_REROUTE");
+              return qf && std::string(qf) == "1";
+            }();
+            const bool is_q_agent = (draft_pool.status[id] == data_provider::AgentStatus::ACTIVE_QUEUE);
+            if ((!queue_fork_reroute || !is_q_agent) &&
+                draft_ctx.current_time_sec - last_detour_sec[id] < 30.0) continue;
+            const uint32_t cur_e = draft_pool.current_edge[id];
+            if (cur_e >= n_edges) continue;
+            const auto route = route_arena_.GetRoute(id);
+            const uint32_t prog = draft_pool.route_progress_idx[id];
+            if (prog + 1 >= route.size()) continue;
+            const uint32_t orig_next = route[prog + 1];
+            if (orig_next >= n_edges) continue;
+            const uint32_t beg = draft_ctx.graph_view->row_ptr[cur_e];
+            const uint32_t end = draft_ctx.graph_view->row_ptr[cur_e + 1];
+            if (end - beg < 2) continue;
+            double sum_w = 0.0;
+            double sum_tf = 0.0;
+            for (int hop = 1; hop <= proactive_hops && (prog + static_cast<uint32_t>(hop)) < route.size(); ++hop) {
+              const uint32_t eh = route[prog + static_cast<uint32_t>(hop)];
+              if (eh >= n_edges) break;
+              sum_w += g_online_dual.weights[eh];
+              sum_tf += std::max(0.1, static_cast<double>(draft_ctx.edge_attributes[eh].t_free_base));
+            }
+            if (sum_w <= (zero_thresh ? sum_tf : 2.0 * sum_tf)) continue;
+            ++checked_this_tick;
+            const uint32_t dest = route.back();
+            auto& ws = g_online_dual.cch_wss[omp_get_thread_num() % g_online_dual.cch_wss.size()];
+            uint32_t d_orig = g_online_dual.cch_router.QueryDistance(ws, orig_next, dest);
+            double best_cost = (d_orig < traffic::router::CchElimTreeRouter::kInfDist)
+                                   ? (static_cast<double>(d_orig) * 0.01 + g_online_dual.weights[orig_next])
+                                   : 1e18;
+            static thread_local std::vector<traffic::EdgeID> best_path;
+            best_path.clear();
+            for (uint32_t k = beg; k < end; ++k) {
+              const uint32_t h = draft_ctx.graph_view->col_ind[k];
+              if (h >= n_edges || h == draft_ctx.cap_hold_edge_id || h == orig_next) continue;
+              const uint32_t cap_h = (h < edge_gate_capacities_.size()) ? edge_gate_capacities_[h] : 1u;
+              if (!s1_geom.CanEnter(draft_pool, h, draft_live[h], cap_h, UINT32_MAX)) continue;
+              uint32_t d_cs = g_online_dual.cch_router.QueryDistance(ws, h, dest);
+              if (d_cs < traffic::router::CchElimTreeRouter::kInfDist) {
+                static const int virtual_res = []() {
+                  const char* vr = std::getenv("TRAFFIC_VIRTUAL_RESERVATION");
+                  return vr ? std::atoi(vr) : 0;
+                }();
+                double v_pen = 0.0;
+                if (virtual_res > 0 && h < g_online_dual.divert_cnt.size() && h < g_online_dual.q_eff_vec.size() &&
+                    g_online_dual.q_eff_vec[h] > 0.0) {
+                  const double v_coeff = (virtual_res == 2) ? 1.0 : 2.0;
+                  v_pen = v_coeff * static_cast<double>(g_online_dual.divert_cnt[h]) / g_online_dual.q_eff_vec[h];
+                }
+                double cost = static_cast<double>(d_cs) * 0.01 + g_online_dual.weights[h] + v_pen;
+                if (cost < best_cost) {
+                  static thread_local std::vector<uint32_t> p;
+                  p.clear();
+                  static const bool use_comp = (std::getenv("TRAFFIC_USE_CCH_COMPRESSED") != nullptr);
+                  if (use_comp) {
+                    static thread_local std::vector<uint64_t> stack;
+                    stack.clear();
+                    g_online_dual.cch_router.QueryCompressedPath(ws, h, dest, stack);
+                    p.push_back(h);
+                    while (!stack.empty()) {
+                      uint32_t nxt = g_online_dual.cch_router.PopNextHop(stack);
+                      if (nxt == UINT32_MAX) break;
+                      p.push_back(nxt);
+                      if (nxt == dest || p.size() >= TRAFFIC_MAX_ROUTE_PATH) break;
+                    }
+                  } else {
+                    g_online_dual.cch_router.QueryPath(ws, h, dest, p);
+                  }
+                  if (!p.empty() && p.front() == h && p.back() == dest && 1 + p.size() <= TRAFFIC_MAX_ROUTE_PATH) {
+                    best_cost = cost;
+                    best_path.clear();
+                    best_path.push_back(cur_e);
+                    best_path.insert(best_path.end(), p.begin(), p.end());
+                  }
+                }
+              }
+            }
+            if (!best_path.empty()) {
+              static thread_local std::vector<uint32_t> dummy_etas;
+              dummy_etas.assign(best_path.size(), 0u);
+              route_arena_.UpdateRoute(id, best_path, dummy_etas);
+              draft_pool.route_progress_idx[id] = 0;
+              last_detour_sec[id] = draft_ctx.current_time_sec;
+              ++detoured_this_tick;
+              static const int virtual_res = []() {
+                const char* vr = std::getenv("TRAFFIC_VIRTUAL_RESERVATION");
+                return vr ? std::atoi(vr) : 0;
+              }();
+              if (virtual_res == 1 && best_path.front() < g_online_dual.divert_cnt.size()) {
+                ++g_online_dual.divert_cnt[best_path.front()];
+              }
+            }
+          }
+        }
         for (const uint32_t id : draft_pool.spillback_wait_queue) {
           if (detoured_this_tick >= 16 || checked_this_tick >= 64) break;
           if (id >= n_agents || in_cyc_map[id]) continue;
@@ -4202,6 +4401,13 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
                 last_detour_sec[id] = draft_ctx.current_time_sec;
                 ++g_enroute_detour;
                 ++detoured_this_tick;
+              static const int virtual_res = []() {
+                const char* vr = std::getenv("TRAFFIC_VIRTUAL_RESERVATION");
+                return vr ? std::atoi(vr) : 0;
+              }();
+              if (virtual_res == 1 && best_path.front() < g_online_dual.divert_cnt.size()) {
+                ++g_online_dual.divert_cnt[best_path.front()];
+              }
                 s1_modified = true;
               } else {
                 last_detour_sec[id] = draft_ctx.current_time_sec - 45.0;
@@ -4356,6 +4562,29 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
   auto t_step1 = std::chrono::steady_clock::now();
   g_online_dual.InitFromEnv(n_edges, draft_ctx, draft_live, edge_gate_capacities_);
   g_online_dual.RecordWardropTick(n_edges, live_edge_volumes_, agent_pool_, route_arena_, current_sim_time_);
+  static const bool head_wait_floor = []() {
+    const char* hw = std::getenv("TRAFFIC_HEAD_WAIT_FLOOR");
+    return hw && std::string(hw) == "1";
+  }();
+  if (head_wait_floor) {
+    static std::vector<double> ag_q_enter_t;
+    if (ag_q_enter_t.size() < n_agents) ag_q_enter_t.assign(n_agents, -1.0);
+    if (g_online_dual.max_q_age_vec.size() != n_edges) g_online_dual.max_q_age_vec.assign(n_edges, 0.0);
+    else std::fill(g_online_dual.max_q_age_vec.begin(), g_online_dual.max_q_age_vec.end(), 0.0);
+    for (const uint32_t id : active_agents_) {
+      if (id >= n_agents) continue;
+      if (agent_pool_.status[id] == data_provider::AgentStatus::ACTIVE_QUEUE) {
+        if (ag_q_enter_t[id] < 0.0) ag_q_enter_t[id] = current_sim_time_;
+        const uint32_t ce = agent_pool_.current_edge[id];
+        if (ce < n_edges) {
+          const double age = std::max(0.0, current_sim_time_ - ag_q_enter_t[id]);
+          if (age > g_online_dual.max_q_age_vec[ce]) g_online_dual.max_q_age_vec[ce] = age;
+        }
+      } else {
+        ag_q_enter_t[id] = -1.0;
+      }
+    }
+  }
   g_online_dual.prof_step_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t_step1 - t_step0).count();
   if (g_online_dual.use_cch && (g_online_dual.prof_ticks % 10000 == 0)) {
     double tot_ms = g_online_dual.prof_step_ns * 1e-6;
