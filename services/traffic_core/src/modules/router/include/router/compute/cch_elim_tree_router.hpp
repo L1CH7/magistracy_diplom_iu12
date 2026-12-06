@@ -111,32 +111,94 @@ class CchElimTreeRouter {
                  const std::vector<uint32_t>& w_node,
                  int num_threads = 8) {
     const uint64_t inf_pack = Pack(kInfDist, kNoMid);
-    std::fill(up_packed_.begin(), up_packed_.end(), inf_pack);
-    std::fill(down_packed_.begin(), down_packed_.end(), inf_pack);
-
     const bool edge_weights = (w_node.size() == targets.size());
+    if (orig_edge_map_.size() != targets.size()) {
+      orig_edge_map_.assign(targets.size(), UINT32_MAX);
+      for (uint32_t old_u = 0; old_u < n_; ++old_u) {
+        uint32_t u = rank_[old_u];
+        for (uint32_t e = offsets[old_u]; e < offsets[old_u + 1]; ++e) {
+          uint32_t v = rank_[targets[e]];
+          if (u < v) {
+            orig_edge_map_[e] = (FindEdge(u, v) << 1);
+          } else if (v < u) {
+            orig_edge_map_[e] = (FindEdge(v, u) << 1) | 1u;
+          }
+        }
+      }
+      prev_w_node_.clear();
+    }
+
+    bool any_changed = false;
+    bool any_increased = false;
+    if (prev_w_node_.size() == w_node.size()) {
+      if (dirty_node_.size() != n_) dirty_node_.assign(n_, 0);
+      else std::fill(dirty_node_.begin(), dirty_node_.end(), 0);
+      for (uint32_t old_u = 0; old_u < n_; ++old_u) {
+        if (edge_weights) {
+          for (uint32_t e = offsets[old_u]; e < offsets[old_u + 1]; ++e) {
+            if (w_node[e] != prev_w_node_[e]) {
+              any_changed = true;
+              if (w_node[e] > prev_w_node_[e]) any_increased = true;
+              uint32_t u = rank_[old_u];
+              while (u != UINT32_MAX && !dirty_node_[u]) {
+                dirty_node_[u] = 1;
+                u = elim_parent_[u];
+              }
+            }
+          }
+        } else {
+          if (w_node[old_u] != prev_w_node_[old_u]) {
+            any_changed = true;
+            if (w_node[old_u] > prev_w_node_[old_u]) any_increased = true;
+            uint32_t u = rank_[old_u];
+            while (u != UINT32_MAX && !dirty_node_[u]) {
+              dirty_node_[u] = 1;
+              u = elim_parent_[u];
+            }
+          }
+        }
+      }
+      if (!any_changed) return;
+    } else {
+      any_changed = true;
+      any_increased = true;
+    }
+    prev_w_node_ = w_node;
+
+    const bool full_rebuild = !prev_valid_;
+    prev_valid_ = true;
+    const bool incremental_dec = !full_rebuild && !any_increased;
+
+    if (!incremental_dec) {
+      std::fill(up_packed_.begin(), up_packed_.end(), inf_pack);
+      std::fill(down_packed_.begin(), down_packed_.end(), inf_pack);
+    }
+
     for (uint32_t old_u = 0; old_u < n_; ++old_u) {
-      uint32_t u = rank_[old_u];
+      const uint32_t ru = rank_[old_u];
+      if (incremental_dec && !dirty_node_[ru]) continue;
       for (uint32_t e = offsets[old_u]; e < offsets[old_u + 1]; ++e) {
+        uint32_t m = orig_edge_map_[e];
+        if (m == UINT32_MAX) continue;
         uint32_t w = edge_weights ? w_node[e] : w_node[old_u];
         uint64_t p_val = Pack(w, kNoMid);
-        uint32_t v = rank_[targets[e]];
-        if (u < v) {
-          uint32_t pos = FindEdge(u, v);
+        uint32_t pos = m >> 1;
+        if ((m & 1u) == 0u) {
           if (p_val < up_packed_[pos]) up_packed_[pos] = p_val;
-        } else if (v < u) {
-          uint32_t pos = FindEdge(v, u);
+        } else {
           if (p_val < down_packed_[pos]) down_packed_[pos] = p_val;
         }
       }
     }
 
+    const int eff_threads = std::min(num_threads, 4);
     for (uint32_t l = 0; l <= max_level_; ++l) {
       uint32_t l0 = level_nodes_off_[l];
       uint32_t l1 = level_nodes_off_[l + 1];
-#pragma omp parallel for schedule(dynamic, 64) num_threads(num_threads) if ((l1 - l0) > 128 && num_threads > 1)
+#pragma omp parallel for schedule(dynamic, 16) num_threads(eff_threads) if ((l1 - l0) > 512 && eff_threads > 1)
       for (uint32_t idx = l0; idx < l1; ++idx) {
         uint32_t u = level_nodes_[idx];
+        if (incremental_dec && !dirty_node_[u]) continue;
         uint32_t e0 = up_off_[u], e1 = up_off_[u + 1];
         for (uint32_t i = e0; i < e1; ++i) {
           uint32_t v = up_tgt_[i];
@@ -354,6 +416,10 @@ class CchElimTreeRouter {
   std::vector<uint32_t> rank_, inv_rank_;
   std::vector<uint32_t> up_off_, up_tgt_, elim_parent_;
   std::vector<uint64_t> up_packed_, down_packed_;
+  mutable std::vector<uint32_t> orig_edge_map_;
+  mutable std::vector<uint32_t> prev_w_node_;
+  mutable std::vector<uint8_t> dirty_node_;
+  mutable bool prev_valid_ = false;
   std::vector<uint32_t> level_nodes_off_, level_nodes_;
 
   static inline uint64_t Pack(uint32_t dist, uint32_t mid) {

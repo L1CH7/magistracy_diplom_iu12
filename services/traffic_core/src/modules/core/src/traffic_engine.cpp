@@ -55,6 +55,7 @@ struct OnlineDualController {
   uint64_t prof_ticks = 0;
   uint64_t prof_pricing_ns = 0;
   uint64_t prof_cust_ns = 0;
+  uint64_t cch_epoch = 0;
   uint64_t prof_query_ns = 0;
   uint64_t prof_step_ns = 0;
   static constexpr double kSlotSec = 300.0;
@@ -280,6 +281,8 @@ struct OnlineDualController {
             }
           }
           cch_router.Customize(cch_offsets, cch_targets, cch_wt_cs, omp_get_max_threads());
+        ++cch_epoch;
+          ++cch_epoch;
           auto tc1 = std::chrono::steady_clock::now();
           prof_cust_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(tc1 - tc0).count();
         }
@@ -430,6 +433,7 @@ struct OnlineDualController {
           }
         }
         cch_router.Customize(cch_offsets, cch_targets, cch_wt_cs, omp_get_max_threads());
+        ++cch_epoch;
         auto tc1 = std::chrono::steady_clock::now();
         prof_cust_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(tc1 - tc0).count();
       }
@@ -3317,6 +3321,10 @@ std::atomic<uint64_t> g_spawn_rerouted{0};
 
 void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx) {
   auto t_step0 = std::chrono::steady_clock::now();
+  static uint64_t fast_pibt_ns = 0;
+  static uint64_t fast_enroute_ns = 0;
+  static uint64_t fast_init_ns = 0;
+  static uint64_t fast_wardrop_ns = 0;
   const uint32_t n_edges = ctx.edge_count;
   const uint32_t n_agents = agent_pool_.Size();
   if (active_agent_pos_.size() != n_agents) {
@@ -4114,7 +4122,9 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
         for (const uint32_t cid : cycle_agents) {
           if (cid < n_agents) draft_s1_in_cycle[cid] = 1;
         }
+        auto t_p0 = std::chrono::steady_clock::now();
         GuidedPibtYieldOnS1(draft_ctx, draft_pool, cap_snap, draft_s1_forward, draft_s1_in_cycle);
+        fast_pibt_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_p0).count();
         s1_modified = true;
         static thread_local std::vector<traffic::router::compute::CapBufferPolicy::AgentView> post_snap_agents;
         post_snap_agents = cap_snap.agents;
@@ -4143,9 +4153,9 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
       g_online_dual.InitFromEnv(n_edges, draft_ctx, draft_live, edge_gate_capacities_);
       auto* or_ptr = router_manager_.GetOracleRouter();
       {
-        static thread_local std::vector<double> last_detour_sec;
+        static std::vector<double> last_detour_sec;
         if (last_detour_sec.size() < n_agents) last_detour_sec.assign(n_agents, -1e9);
-        static thread_local std::vector<uint8_t> in_cyc_map;
+        static std::vector<uint8_t> in_cyc_map;
         if (in_cyc_map.size() < n_agents) in_cyc_map.assign(n_agents, 0);
         for (const uint32_t cid : cycle_agents) {
           if (cid < n_agents) in_cyc_map[cid] = 1;
@@ -4171,10 +4181,180 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
           const char* z = std::getenv("TRAFFIC_PROACTIVE_ZERO_THRESH");
           return z && std::string(z) == "1";
         }();
+        auto t_en0 = std::chrono::steady_clock::now();
         if (proactive_hops > 0 && g_online_dual.use_cch && g_online_dual.cch_built &&
             g_online_dual.weights.size() >= n_edges && draft_ctx.edge_attributes != nullptr) {
+          struct AgentCchDistCache {
+            uint64_t epoch = 0;
+            uint32_t cur_e = UINT32_MAX;
+            uint32_t orig_next = UINT32_MAX;
+            uint32_t d_orig = UINT32_MAX;
+            uint8_t cnt = 0;
+            uint32_t h[8]{};
+            uint32_t d[8]{};
+          };
+          static std::vector<AgentCchDistCache> agent_cch_cache;
+          if (agent_cch_cache.size() < n_agents) {
+            agent_cch_cache.resize(n_agents);
+          }
+          const uint64_t cur_epoch = g_online_dual.cch_epoch;
+          static const bool queue_fork_reroute = []() {
+            const char* qf = std::getenv("TRAFFIC_QUEUE_FORK_REROUTE");
+            return qf && std::string(qf) == "1";
+          }();
+          static const int virtual_res = []() {
+            const char* vr = std::getenv("TRAFFIC_VIRTUAL_RESERVATION");
+            return vr ? std::atoi(vr) : 0;
+          }();
+          static const bool use_comp = (std::getenv("TRAFFIC_USE_CCH_COMPRESSED") != nullptr);
+          if (proactive_unlimited) {
+            struct DetourCand {
+              uint32_t id;
+              uint32_t cur_e;
+              uint32_t best_h;
+              uint32_t dest;
+            };
+            const int n_act = static_cast<int>(active_agents_.size());
+            const int max_t = std::max(1, omp_get_max_threads());
+            if (static_cast<int>(g_online_dual.cch_wss.size()) < max_t) {
+              const size_t old_sz = g_online_dual.cch_wss.size();
+              g_online_dual.cch_wss.resize(static_cast<size_t>(max_t));
+              for (size_t ti = old_sz; ti < g_online_dual.cch_wss.size(); ++ti) {
+                g_online_dual.cch_wss[ti].Init(n_edges);
+              }
+            }
+            std::vector<std::vector<DetourCand>> thr_cands(static_cast<size_t>(max_t));
+            #pragma omp parallel
+            {
+              const int tid = omp_get_thread_num();
+              auto& ws = g_online_dual.cch_wss[static_cast<size_t>(tid) % g_online_dual.cch_wss.size()];
+              auto& local_cands = thr_cands[static_cast<size_t>(tid) % thr_cands.size()];
+              #pragma omp for schedule(dynamic, 64) nowait
+              for (int ai = 0; ai < n_act; ++ai) {
+                const uint32_t id = active_agents_[static_cast<size_t>(ai)];
+                if (id >= n_agents || in_cyc_map[id]) continue;
+                const bool is_q_agent = (draft_pool.status[id] == data_provider::AgentStatus::ACTIVE_QUEUE);
+                if ((!queue_fork_reroute || !is_q_agent) &&
+                    draft_ctx.current_time_sec - last_detour_sec[id] < 30.0) continue;
+                const uint32_t cur_e = draft_pool.current_edge[id];
+                if (cur_e >= n_edges) continue;
+                const auto route = route_arena_.GetRoute(id);
+                const uint32_t prog = draft_pool.route_progress_idx[id];
+                if (prog + 1 >= route.size()) continue;
+                const uint32_t orig_next = route[prog + 1];
+                if (orig_next >= n_edges) continue;
+                const uint32_t beg = draft_ctx.graph_view->row_ptr[cur_e];
+                const uint32_t end = draft_ctx.graph_view->row_ptr[cur_e + 1];
+                if (end - beg < 2) continue;
+                double sum_w = 0.0;
+                double sum_tf = 0.0;
+                for (int hop = 1; hop <= proactive_hops && (prog + static_cast<uint32_t>(hop)) < route.size(); ++hop) {
+                  const uint32_t eh = route[prog + static_cast<uint32_t>(hop)];
+                  if (eh >= n_edges) break;
+                  sum_w += g_online_dual.weights[eh];
+                  sum_tf += std::max(0.1, static_cast<double>(draft_ctx.edge_attributes[eh].t_free_base));
+                }
+                if (sum_w <= (zero_thresh ? sum_tf : 2.0 * sum_tf)) continue;
+                const uint32_t dest = route.back();
+                auto& ac = agent_cch_cache[id];
+                const bool cache_hit = (ac.epoch == cur_epoch && ac.cur_e == cur_e && ac.orig_next == orig_next && (end - beg) <= 8);
+                uint32_t d_orig = cache_hit ? ac.d_orig : g_online_dual.cch_router.QueryDistance(ws, orig_next, dest);
+                if (!cache_hit && (end - beg) <= 8) {
+                  ac.epoch = cur_epoch;
+                  ac.cur_e = cur_e;
+                  ac.orig_next = orig_next;
+                  ac.d_orig = d_orig;
+                  ac.cnt = 0;
+                }
+                double best_cost = (d_orig < traffic::router::CchElimTreeRouter::kInfDist)
+                                       ? (static_cast<double>(d_orig) * 0.01 + g_online_dual.weights[orig_next])
+                                       : 1e18;
+                uint32_t best_h = UINT32_MAX;
+                for (uint32_t k = beg; k < end; ++k) {
+                  const uint32_t h = draft_ctx.graph_view->col_ind[k];
+                  if (h >= n_edges || h == draft_ctx.cap_hold_edge_id || h == orig_next) continue;
+                  const uint32_t cap_h = (h < edge_gate_capacities_.size()) ? edge_gate_capacities_[h] : 1u;
+                  if (!s1_geom.CanEnter(draft_pool, h, draft_live[h], cap_h, UINT32_MAX)) continue;
+                  uint32_t d_cs = traffic::router::CchElimTreeRouter::kInfDist;
+                  if (cache_hit) {
+                    for (uint8_t ci = 0; ci < ac.cnt; ++ci) {
+                      if (ac.h[ci] == h) { d_cs = ac.d[ci]; break; }
+                    }
+                    if (d_cs == traffic::router::CchElimTreeRouter::kInfDist && ac.cnt < 8) {
+                      d_cs = g_online_dual.cch_router.QueryDistance(ws, h, dest);
+                      ac.h[ac.cnt] = h;
+                      ac.d[ac.cnt] = d_cs;
+                      ++ac.cnt;
+                    }
+                  } else {
+                    d_cs = g_online_dual.cch_router.QueryDistance(ws, h, dest);
+                    if ((end - beg) <= 8 && ac.cnt < 8) {
+                      ac.h[ac.cnt] = h;
+                      ac.d[ac.cnt] = d_cs;
+                      ++ac.cnt;
+                    }
+                  }
+                  if (d_cs < traffic::router::CchElimTreeRouter::kInfDist) {
+                    double v_pen = 0.0;
+                    if (virtual_res > 0 && h < g_online_dual.divert_cnt.size() && h < g_online_dual.q_eff_vec.size() &&
+                        g_online_dual.q_eff_vec[h] > 0.0) {
+                      const double v_coeff = (virtual_res == 2) ? 1.0 : 2.0;
+                      v_pen = v_coeff * static_cast<double>(g_online_dual.divert_cnt[h]) / g_online_dual.q_eff_vec[h];
+                    }
+                    double cost = static_cast<double>(d_cs) * 0.01 + g_online_dual.weights[h] + v_pen;
+                    if (cost < best_cost) {
+                      best_cost = cost;
+                      best_h = h;
+                    }
+                  }
+                }
+                if (best_h != UINT32_MAX) {
+                  local_cands.push_back(DetourCand{id, cur_e, best_h, dest});
+                }
+              }
+            }
+            std::vector<DetourCand> all_cands;
+            for (auto& vc : thr_cands) {
+              for (auto& c : vc) all_cands.push_back(c);
+            }
+            std::sort(all_cands.begin(), all_cands.end(), [](const DetourCand& a, const DetourCand& b) { return a.id < b.id; });
+            auto& ws0 = g_online_dual.cch_wss[0];
+            static thread_local std::vector<traffic::EdgeID> best_path;
+            static thread_local std::vector<uint32_t> p;
+            static thread_local std::vector<uint64_t> stack;
+            static thread_local std::vector<uint32_t> dummy_etas;
+            for (const auto& c : all_cands) {
+              p.clear();
+              if (use_comp) {
+                stack.clear();
+                g_online_dual.cch_router.QueryCompressedPath(ws0, c.best_h, c.dest, stack);
+                p.push_back(c.best_h);
+                while (!stack.empty()) {
+                  uint32_t nxt = g_online_dual.cch_router.PopNextHop(stack);
+                  if (nxt == UINT32_MAX) break;
+                  p.push_back(nxt);
+                  if (nxt == c.dest || p.size() >= TRAFFIC_MAX_ROUTE_PATH) break;
+                }
+              } else {
+                g_online_dual.cch_router.QueryPath(ws0, c.best_h, c.dest, p);
+              }
+              if (!p.empty() && p.front() == c.best_h && p.back() == c.dest && 1 + p.size() <= TRAFFIC_MAX_ROUTE_PATH) {
+                best_path.clear();
+                best_path.push_back(c.cur_e);
+                best_path.insert(best_path.end(), p.begin(), p.end());
+                dummy_etas.assign(best_path.size(), 0u);
+                route_arena_.UpdateRoute(c.id, best_path, dummy_etas);
+                draft_pool.route_progress_idx[c.id] = 0;
+                last_detour_sec[c.id] = draft_ctx.current_time_sec;
+                ++detoured_this_tick;
+                if (virtual_res == 1 && best_path.front() < g_online_dual.divert_cnt.size()) {
+                  ++g_online_dual.divert_cnt[best_path.front()];
+                }
+              }
+            }
+          } else {
           for (const uint32_t id : active_agents_) {
-            if (!proactive_unlimited && (detoured_this_tick >= 16 || checked_this_tick >= 64)) break;
+            if (detoured_this_tick >= 16 || checked_this_tick >= 64) break;
             if (id >= n_agents || in_cyc_map[id]) continue;
             static const bool queue_fork_reroute = []() {
               const char* qf = std::getenv("TRAFFIC_QUEUE_FORK_REROUTE");
@@ -4271,6 +4451,7 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
                 ++g_online_dual.divert_cnt[best_path.front()];
               }
             }
+          }
           }
         }
         for (const uint32_t id : draft_pool.spillback_wait_queue) {
@@ -4419,6 +4600,7 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
         for (const uint32_t cid : cycle_agents) {
           if (cid < n_agents) in_cyc_map[cid] = 0;
         }
+        fast_enroute_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_en0).count();
       }
     }
     if (!strict_cap_no_release_for_test_ && strict_cap_force_release_agent_for_test_ != UINT32_MAX) {
@@ -4560,8 +4742,12 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
   }();
   ++g_online_dual.prof_ticks;
   auto t_step1 = std::chrono::steady_clock::now();
+  auto t_ie0 = std::chrono::steady_clock::now();
   g_online_dual.InitFromEnv(n_edges, draft_ctx, draft_live, edge_gate_capacities_);
+  auto t_ie1 = std::chrono::steady_clock::now();
+  fast_init_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t_ie1 - t_ie0).count();
   g_online_dual.RecordWardropTick(n_edges, live_edge_volumes_, agent_pool_, route_arena_, current_sim_time_);
+  fast_wardrop_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_ie1).count();
   static const bool head_wait_floor = []() {
     const char* hw = std::getenv("TRAFFIC_HEAD_WAIT_FLOOR");
     return hw && std::string(hw) == "1";
@@ -4586,6 +4772,21 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
     }
   }
   g_online_dual.prof_step_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t_step1 - t_step0).count();
+  if (g_online_dual.prof_ticks % 900 == 0) {
+    double tot_ms = g_online_dual.prof_step_ns * 1e-6;
+    double cust_ms = g_online_dual.prof_cust_ns * 1e-6;
+    double pibt_ms = fast_pibt_ns * 1e-6;
+    double enr_ms = fast_enroute_ns * 1e-6;
+    double init_ms = fast_init_ns * 1e-6;
+    double ward_ms = fast_wardrop_ns * 1e-6;
+    std::cout << "[FAST_PROF] ticks=" << g_online_dual.prof_ticks
+              << " v2_tot_ms=" << tot_ms
+              << " enroute_ms=" << enr_ms
+              << " pibt_ms=" << pibt_ms
+              << " init_env_ms=" << init_ms
+              << " cch_cust_ms=" << cust_ms
+              << " wardrop_ms=" << ward_ms << "\n" << std::flush;
+  }
   if (g_online_dual.use_cch && (g_online_dual.prof_ticks % 10000 == 0)) {
     double tot_ms = g_online_dual.prof_step_ns * 1e-6;
     double cust_ms = g_online_dual.prof_cust_ns * 1e-6;
