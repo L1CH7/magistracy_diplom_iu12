@@ -21,6 +21,7 @@ class CchElimTreeRouter {
     std::vector<uint32_t> stamp_f, stamp_b;
     std::vector<uint32_t> parent_f, parent_b;
     uint32_t cur_stamp = 0;
+    uint32_t cur_stamp_b = 0;
 
     void Init(uint32_t n) {
       dist_f.assign(n, kInfDist);
@@ -30,6 +31,7 @@ class CchElimTreeRouter {
       parent_f.assign(n, UINT32_MAX);
       parent_b.assign(n, UINT32_MAX);
       cur_stamp = 0;
+      cur_stamp_b = 0;
     }
   };
 
@@ -277,6 +279,15 @@ class CchElimTreeRouter {
     }
     }
 
+    if (up_dist_.size() != up_packed_.size()) {
+      up_dist_.resize(up_packed_.size());
+      down_dist_.resize(down_packed_.size());
+    }
+    for (size_t idx = 0; idx < up_packed_.size(); ++idx) {
+      up_dist_[idx] = UnpackDist(up_packed_[idx]);
+      down_dist_[idx] = UnpackDist(down_packed_[idx]);
+    }
+
     static const bool self_check = []() {
       const char* e = std::getenv("TRAFFIC_CCH_SELF_CHECK");
       return e && std::string(e) == "1";
@@ -345,6 +356,56 @@ class CchElimTreeRouter {
   uint32_t QueryDistance(QueryWorkspace& ws, uint32_t s_raw, uint32_t t_raw) const {
     uint32_t meet = UINT32_MAX;
     return QueryCore(ws, s_raw, t_raw, meet, false);
+  }
+
+  void PrepareBackward(QueryWorkspace& ws, uint32_t t_raw) const {
+    uint32_t t = rank_[t_raw];
+    ws.cur_stamp_b++;
+    const uint32_t stb = ws.cur_stamp_b;
+    for (uint32_t u = t; u != UINT32_MAX; u = elim_parent_[u]) {
+      ws.stamp_b[u] = stb;
+      ws.dist_b[u] = kInfDist;
+    }
+    ws.dist_b[t] = 0;
+    for (uint32_t u = t; u != UINT32_MAX; u = elim_parent_[u]) {
+      uint32_t p = elim_parent_[u];
+      if (p != UINT32_MAX) __builtin_prefetch(&down_dist_[up_off_[p]], 0, 1);
+      uint32_t du = ws.dist_b[u];
+      if (du >= kInfDist) continue;
+      for (uint32_t e = up_off_[u]; e < up_off_[u + 1]; ++e) {
+        uint32_t v = up_tgt_[e];
+        uint32_t nd = du + down_dist_[e];
+        ws.dist_b[v] = (nd < ws.dist_b[v]) ? nd : ws.dist_b[v];
+      }
+    }
+  }
+
+  uint32_t QueryFromPreparedBackward(QueryWorkspace& ws, uint32_t s_raw) const {
+    uint32_t s = rank_[s_raw];
+    ws.cur_stamp++;
+    const uint32_t st = ws.cur_stamp;
+    const uint32_t stb = ws.cur_stamp_b;
+    for (uint32_t u = s; u != UINT32_MAX; u = elim_parent_[u]) {
+      ws.stamp_f[u] = st;
+      ws.dist_f[u] = kInfDist;
+    }
+    ws.dist_f[s] = 0;
+    uint32_t best_dist = kInfDist;
+    for (uint32_t u = s; u != UINT32_MAX; u = elim_parent_[u]) {
+      uint32_t p = elim_parent_[u];
+      if (p != UINT32_MAX) __builtin_prefetch(&up_dist_[up_off_[p]], 0, 1);
+      uint32_t du = ws.dist_f[u];
+      if (du >= best_dist) continue;
+      if (ws.stamp_b[u] == stb && du + ws.dist_b[u] < best_dist) {
+        best_dist = du + ws.dist_b[u];
+      }
+      for (uint32_t e = up_off_[u]; e < up_off_[u + 1]; ++e) {
+        uint32_t v = up_tgt_[e];
+        uint32_t nd = du + up_dist_[e];
+        ws.dist_f[v] = (nd < ws.dist_f[v]) ? nd : ws.dist_f[v];
+      }
+    }
+    return best_dist;
   }
 
   // Lazy unpacking: returns next hop segment ID in original numbering, or UINT32_MAX if unreachable
@@ -531,6 +592,7 @@ class CchElimTreeRouter {
   std::vector<uint32_t> rank_, inv_rank_;
   std::vector<uint32_t> up_off_, up_tgt_, elim_parent_;
   std::vector<uint64_t> up_packed_, down_packed_;
+  mutable std::vector<uint32_t> up_dist_, down_dist_;
   struct LowerTri { uint32_t u, i, j; };
   mutable std::vector<uint32_t> lt_off_;
   mutable std::vector<LowerTri> lt_data_;
@@ -611,14 +673,18 @@ class CchElimTreeRouter {
     if (track_parent) ws.parent_f[s] = UINT32_MAX;
 
     for (uint32_t u = s; u != UINT32_MAX; u = elim_parent_[u]) {
+      uint32_t p = elim_parent_[u];
+      if (p != UINT32_MAX) __builtin_prefetch(&up_dist_[up_off_[p]], 0, 1);
       uint32_t du = ws.dist_f[u];
       if (du >= kInfDist) continue;
       for (uint32_t e = up_off_[u]; e < up_off_[u + 1]; ++e) {
         uint32_t v = up_tgt_[e];
-        uint32_t nd = du + UnpackDist(up_packed_[e]);
-        if (nd < ws.dist_f[v]) {
+        uint32_t nd = du + up_dist_[e];
+        if (!track_parent) {
+          ws.dist_f[v] = (nd < ws.dist_f[v]) ? nd : ws.dist_f[v];
+        } else if (nd < ws.dist_f[v]) {
           ws.dist_f[v] = nd;
-          if (track_parent) ws.parent_f[v] = u;
+          ws.parent_f[v] = u;
         }
       }
     }
@@ -633,6 +699,8 @@ class CchElimTreeRouter {
     uint32_t best_dist = kInfDist;
     meet_node = UINT32_MAX;
     for (uint32_t u = t; u != UINT32_MAX; u = elim_parent_[u]) {
+      uint32_t p = elim_parent_[u];
+      if (p != UINT32_MAX) __builtin_prefetch(&down_dist_[up_off_[p]], 0, 1);
       uint32_t du = ws.dist_b[u];
       if (du >= best_dist) continue;
       if (ws.stamp_f[u] == st && ws.dist_f[u] + du < best_dist) {
@@ -641,10 +709,12 @@ class CchElimTreeRouter {
       }
       for (uint32_t e = up_off_[u]; e < up_off_[u + 1]; ++e) {
         uint32_t v = up_tgt_[e];
-        uint32_t nd = du + UnpackDist(down_packed_[e]);
-        if (nd < ws.dist_b[v]) {
+        uint32_t nd = du + down_dist_[e];
+        if (!track_parent) {
+          ws.dist_b[v] = (nd < ws.dist_b[v]) ? nd : ws.dist_b[v];
+        } else if (nd < ws.dist_b[v]) {
           ws.dist_b[v] = nd;
-          if (track_parent) ws.parent_b[v] = u;
+          ws.parent_b[v] = u;
         }
       }
     }
