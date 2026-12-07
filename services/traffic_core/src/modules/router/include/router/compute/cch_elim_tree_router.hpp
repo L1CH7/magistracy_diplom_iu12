@@ -126,6 +126,7 @@ class CchElimTreeRouter {
         }
       }
       prev_w_node_.clear();
+      BuildLowerTriangles();
     }
 
     bool any_changed = false;
@@ -139,7 +140,9 @@ class CchElimTreeRouter {
             if (w_node[e] != prev_w_node_[e]) {
               any_changed = true;
               if (w_node[e] > prev_w_node_[e]) any_increased = true;
-              uint32_t u = rank_[old_u];
+              uint32_t ru = rank_[old_u];
+              uint32_t rv = rank_[targets[e]];
+              uint32_t u = (ru < rv) ? ru : rv;
               while (u != UINT32_MAX && !dirty_node_[u]) {
                 dirty_node_[u] = 1;
                 u = elim_parent_[u];
@@ -168,10 +171,17 @@ class CchElimTreeRouter {
     const bool full_rebuild = !prev_valid_;
     prev_valid_ = true;
     const bool incremental_dec = !full_rebuild && !any_increased;
+    const bool incremental_inc = !full_rebuild && any_increased;
 
-    if (!incremental_dec) {
+    if (full_rebuild) {
       std::fill(up_packed_.begin(), up_packed_.end(), inf_pack);
       std::fill(down_packed_.begin(), down_packed_.end(), inf_pack);
+    } else if (incremental_inc) {
+      for (uint32_t u = 0; u < n_; ++u) {
+        if (!dirty_node_[u]) continue;
+        std::fill(up_packed_.begin() + up_off_[u], up_packed_.begin() + up_off_[u + 1], inf_pack);
+        std::fill(down_packed_.begin() + up_off_[u], down_packed_.begin() + up_off_[u + 1], inf_pack);
+      }
     }
 
     for (uint32_t old_u = 0; old_u < n_; ++old_u) {
@@ -180,6 +190,11 @@ class CchElimTreeRouter {
       for (uint32_t e = offsets[old_u]; e < offsets[old_u + 1]; ++e) {
         uint32_t m = orig_edge_map_[e];
         if (m == UINT32_MAX) continue;
+        if (incremental_inc) {
+          const uint32_t rv = rank_[targets[e]];
+          const uint32_t min_uv = (ru < rv) ? ru : rv;
+          if (!dirty_node_[min_uv]) continue;
+        }
         uint32_t w = edge_weights ? w_node[e] : w_node[old_u];
         uint64_t p_val = Pack(w, kNoMid);
         uint32_t pos = m >> 1;
@@ -192,6 +207,40 @@ class CchElimTreeRouter {
     }
 
     const int eff_threads = std::min(num_threads, 4);
+    if (incremental_inc) {
+      for (uint32_t l = 0; l <= max_level_; ++l) {
+        uint32_t l0 = level_nodes_off_[l];
+        uint32_t l1 = level_nodes_off_[l + 1];
+#pragma omp parallel for schedule(dynamic, 16) num_threads(eff_threads) if ((l1 - l0) > 512 && eff_threads > 1)
+        for (uint32_t idx = l0; idx < l1; ++idx) {
+          uint32_t v = level_nodes_[idx];
+          if (!dirty_node_[v]) continue;
+          uint32_t ve0 = up_off_[v], ve1 = up_off_[v + 1];
+          for (uint32_t k = ve0; k < ve1; ++k) {
+            uint64_t best_up = up_packed_[k];
+            uint64_t best_down = down_packed_[k];
+            uint32_t t0 = lt_off_[k], t1 = lt_off_[k + 1];
+            for (uint32_t t = t0; t < t1; ++t) {
+              const auto& tri = lt_data_[t];
+              uint32_t u_to_v = UnpackDist(up_packed_[tri.i]);
+              uint32_t v_to_u = UnpackDist(down_packed_[tri.i]);
+              uint32_t u_to_w = UnpackDist(up_packed_[tri.j]);
+              uint32_t w_to_u = UnpackDist(down_packed_[tri.j]);
+              if (v_to_u < kInfDist && u_to_w < kInfDist) {
+                uint64_t cand = Pack(v_to_u + u_to_w, tri.u);
+                if (cand < best_up) best_up = cand;
+              }
+              if (u_to_v < kInfDist && w_to_u < kInfDist) {
+                uint64_t cand = Pack(u_to_v + w_to_u, tri.u);
+                if (cand < best_down) best_down = cand;
+              }
+            }
+            up_packed_[k] = best_up;
+            down_packed_[k] = best_down;
+          }
+        }
+      }
+    } else {
     for (uint32_t l = 0; l <= max_level_; ++l) {
       uint32_t l0 = level_nodes_off_[l];
       uint32_t l1 = level_nodes_off_[l + 1];
@@ -222,6 +271,71 @@ class CchElimTreeRouter {
               }
             }
           }
+        }
+      }
+    }
+    }
+
+    static const bool self_check = []() {
+      const char* e = std::getenv("TRAFFIC_CCH_SELF_CHECK");
+      return e && std::string(e) == "1";
+    }();
+    if (self_check && !full_rebuild) {
+      static int call_idx = 0;
+      ++call_idx;
+      if (call_idx <= 3 || (call_idx >= 360 && call_idx <= 480 && (call_idx % 20 == 0))) {
+        std::vector<uint64_t> ref_up(up_packed_.size(), inf_pack);
+        std::vector<uint64_t> ref_down(down_packed_.size(), inf_pack);
+        for (uint32_t old_u = 0; old_u < n_; ++old_u) {
+          for (uint32_t e = offsets[old_u]; e < offsets[old_u + 1]; ++e) {
+            uint32_t m = orig_edge_map_[e];
+            if (m == UINT32_MAX) continue;
+            uint32_t w = edge_weights ? w_node[e] : w_node[old_u];
+            uint64_t p_val = Pack(w, kNoMid);
+            uint32_t pos = m >> 1;
+            if ((m & 1u) == 0u) { if (p_val < ref_up[pos]) ref_up[pos] = p_val; }
+            else { if (p_val < ref_down[pos]) ref_down[pos] = p_val; }
+          }
+        }
+        for (uint32_t l = 0; l <= max_level_; ++l) {
+          for (uint32_t idx = level_nodes_off_[l]; idx < level_nodes_off_[l + 1]; ++idx) {
+            uint32_t u = level_nodes_[idx];
+            uint32_t e0 = up_off_[u], e1 = up_off_[u + 1];
+            for (uint32_t i = e0; i < e1; ++i) {
+              uint32_t v = up_tgt_[i];
+              uint32_t u_to_v = UnpackDist(ref_up[i]), v_to_u = UnpackDist(ref_down[i]);
+              if (u_to_v >= kInfDist && v_to_u >= kInfDist) continue;
+              uint32_t ve0 = up_off_[v], ve1 = up_off_[v + 1], k = ve0;
+              for (uint32_t j = i + 1; j < e1; ++j) {
+                uint32_t w = up_tgt_[j];
+                while (k < ve1 && up_tgt_[k] < w) ++k;
+                if (k < ve1 && up_tgt_[k] == w) {
+                  uint32_t u_to_w = UnpackDist(ref_up[j]);
+                  if (v_to_u < kInfDist && u_to_w < kInfDist) {
+                    uint64_t p = Pack(v_to_u + u_to_w, u);
+                    if (p < ref_up[k]) ref_up[k] = p;
+                  }
+                  uint32_t w_to_u = UnpackDist(ref_down[j]);
+                  if (u_to_v < kInfDist && w_to_u < kInfDist) {
+                    uint64_t p = Pack(u_to_v + w_to_u, u);
+                    if (p < ref_down[k]) ref_down[k] = p;
+                  }
+                }
+              }
+            }
+          }
+        }
+        uint64_t diff_cnt = 0;
+        for (size_t idx = 0; idx < up_packed_.size(); ++idx) {
+          if (UnpackDist(up_packed_[idx]) != UnpackDist(ref_up[idx])) ++diff_cnt;
+          if (UnpackDist(down_packed_[idx]) != UnpackDist(ref_down[idx])) ++diff_cnt;
+        }
+        if (diff_cnt > 0) {
+          std::cerr << "[CCH_SELF_CHECK] FAIL call=" << call_idx << " inc=" << incremental_inc
+                    << " diff_cnt=" << diff_cnt << "\n";
+        } else {
+          std::cerr << "[CCH_SELF_CHECK] PASS call=" << call_idx << " inc=" << incremental_inc
+                    << " max_diff=0\n";
         }
       }
     }
@@ -416,6 +530,43 @@ class CchElimTreeRouter {
   std::vector<uint32_t> rank_, inv_rank_;
   std::vector<uint32_t> up_off_, up_tgt_, elim_parent_;
   std::vector<uint64_t> up_packed_, down_packed_;
+  struct LowerTri { uint32_t u, i, j; };
+  mutable std::vector<uint32_t> lt_off_;
+  mutable std::vector<LowerTri> lt_data_;
+
+  void BuildLowerTriangles() const {
+    const size_t m = up_tgt_.size();
+    std::vector<uint32_t> cnt(m, 0);
+    for (uint32_t u = 0; u < n_; ++u) {
+      uint32_t e0 = up_off_[u], e1 = up_off_[u + 1];
+      for (uint32_t i = e0; i < e1; ++i) {
+        uint32_t v = up_tgt_[i];
+        uint32_t ve0 = up_off_[v], ve1 = up_off_[v + 1], k = ve0;
+        for (uint32_t j = i + 1; j < e1; ++j) {
+          uint32_t w = up_tgt_[j];
+          while (k < ve1 && up_tgt_[k] < w) ++k;
+          if (k < ve1 && up_tgt_[k] == w) ++cnt[k];
+        }
+      }
+    }
+    lt_off_.assign(m + 1, 0);
+    for (size_t k = 0; k < m; ++k) lt_off_[k + 1] = lt_off_[k] + cnt[k];
+    lt_data_.resize(lt_off_[m]);
+    std::vector<uint32_t> cur = lt_off_;
+    for (uint32_t u = 0; u < n_; ++u) {
+      uint32_t e0 = up_off_[u], e1 = up_off_[u + 1];
+      for (uint32_t i = e0; i < e1; ++i) {
+        uint32_t v = up_tgt_[i];
+        uint32_t ve0 = up_off_[v], ve1 = up_off_[v + 1], k = ve0;
+        for (uint32_t j = i + 1; j < e1; ++j) {
+          uint32_t w = up_tgt_[j];
+          while (k < ve1 && up_tgt_[k] < w) ++k;
+          if (k < ve1 && up_tgt_[k] == w) lt_data_[cur[k]++] = {u, i, j};
+        }
+      }
+    }
+  }
+
   mutable std::vector<uint32_t> orig_edge_map_;
   mutable std::vector<uint32_t> prev_w_node_;
   mutable std::vector<uint8_t> dirty_node_;
