@@ -380,7 +380,8 @@ class CchElimTreeRouter {
     }
   }
 
-  uint32_t QueryFromPreparedBackward(QueryWorkspace& ws, uint32_t s_raw) const {
+  uint32_t QueryFromPreparedBackward(QueryWorkspace& ws, uint32_t s_raw,
+                                     uint32_t limit_cs = kInfDist) const {
     uint32_t s = rank_[s_raw];
     ws.cur_stamp++;
     const uint32_t st = ws.cur_stamp;
@@ -390,7 +391,7 @@ class CchElimTreeRouter {
       ws.dist_f[u] = kInfDist;
     }
     ws.dist_f[s] = 0;
-    uint32_t best_dist = kInfDist;
+    uint32_t best_dist = limit_cs;
     for (uint32_t u = s; u != UINT32_MAX; u = elim_parent_[u]) {
       uint32_t p = elim_parent_[u];
       if (p != UINT32_MAX) __builtin_prefetch(&up_dist_[up_off_[p]], 0, 1);
