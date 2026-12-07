@@ -4190,6 +4190,7 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
             uint32_t orig_next = UINT32_MAX;
             uint32_t d_orig = UINT32_MAX;
             uint8_t cnt = 0;
+            uint8_t no_detour = 0;
             uint32_t h[8]{};
             uint32_t d[8]{};
           };
@@ -4238,6 +4239,18 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
                     draft_ctx.current_time_sec - last_detour_sec[id] < 30.0) continue;
                 const uint32_t cur_e = draft_pool.current_edge[id];
                 if (cur_e >= n_edges) continue;
+                if (!is_q_agent) {
+                  static const float dual_dt_sec = []() {
+                    const char* s = std::getenv("TRAFFIC_DUAL_DT");
+                    if (!s || !*s) return 5.0f;
+                    const float v = std::strtof(s, nullptr);
+                    return (v > 0.0f) ? v : 5.0f;
+                  }();
+                  const float len_m = (cur_e < edge_lengths_cache_.size()) ? edge_lengths_cache_[cur_e] : 0.0f;
+                  const float rem_m = std::max(0.0f, len_m - draft_pool.pos_meters[id]);
+                  const float spd = std::max(1.0f, draft_pool.velocity_mps[id]);
+                  if (rem_m / spd > dual_dt_sec) continue;
+                }
                 const auto route = route_arena_.GetRoute(id);
                 const uint32_t prog = draft_pool.route_progress_idx[id];
                 if (prog + 1 >= route.size()) continue;
@@ -4258,6 +4271,19 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
                 const uint32_t dest = route.back();
                 auto& ac = agent_cch_cache[id];
                 const bool cache_hit = (ac.epoch == cur_epoch && ac.cur_e == cur_e && ac.orig_next == orig_next && (end - beg) <= 8);
+                if (cache_hit && ac.no_detour) continue;
+                uint32_t valid_h[8];
+                uint8_t n_valid = 0;
+                if ((end - beg) <= 8) {
+                  for (uint32_t k = beg; k < end; ++k) {
+                    const uint32_t h = draft_ctx.graph_view->col_ind[k];
+                    if (h >= n_edges || h == draft_ctx.cap_hold_edge_id || h == orig_next) continue;
+                    const uint32_t cap_h = (h < edge_gate_capacities_.size()) ? edge_gate_capacities_[h] : 1u;
+                    if (!s1_geom.CanEnter(draft_pool, h, draft_live[h], cap_h, UINT32_MAX)) continue;
+                    valid_h[n_valid++] = h;
+                  }
+                  if (n_valid == 0) continue;
+                }
                 uint32_t d_orig = traffic::router::CchElimTreeRouter::kInfDist;
                 if (cache_hit) {
                   d_orig = ac.d_orig;
@@ -4271,16 +4297,21 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
                   ac.orig_next = orig_next;
                   ac.d_orig = d_orig;
                   ac.cnt = 0;
+                  ac.no_detour = 0;
                 }
                 double best_cost = (d_orig < traffic::router::CchElimTreeRouter::kInfDist)
                                        ? (static_cast<double>(d_orig) * 0.01 + g_online_dual.weights[orig_next])
                                        : 1e18;
                 uint32_t best_h = UINT32_MAX;
-                for (uint32_t k = beg; k < end; ++k) {
-                  const uint32_t h = draft_ctx.graph_view->col_ind[k];
-                  if (h >= n_edges || h == draft_ctx.cap_hold_edge_id || h == orig_next) continue;
-                  const uint32_t cap_h = (h < edge_gate_capacities_.size()) ? edge_gate_capacities_[h] : 1u;
-                  if (!s1_geom.CanEnter(draft_pool, h, draft_live[h], cap_h, UINT32_MAX)) continue;
+                bool any_vpen = false;
+                const uint32_t loop_n = ((end - beg) <= 8) ? n_valid : (end - beg);
+                for (uint32_t idx_k = 0; idx_k < loop_n; ++idx_k) {
+                  const uint32_t h = ((end - beg) <= 8) ? valid_h[idx_k] : draft_ctx.graph_view->col_ind[beg + idx_k];
+                  if ((end - beg) > 8) {
+                    if (h >= n_edges || h == draft_ctx.cap_hold_edge_id || h == orig_next) continue;
+                    const uint32_t cap_h = (h < edge_gate_capacities_.size()) ? edge_gate_capacities_[h] : 1u;
+                    if (!s1_geom.CanEnter(draft_pool, h, draft_live[h], cap_h, UINT32_MAX)) continue;
+                  }
                   uint32_t d_cs = traffic::router::CchElimTreeRouter::kInfDist;
                   if (cache_hit) {
                     for (uint8_t ci = 0; ci < ac.cnt; ++ci) {
@@ -4293,8 +4324,13 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
                       ++ac.cnt;
                     }
                   } else {
-                    d_cs = g_online_dual.cch_router.QueryFromPreparedBackward(ws, h);
-                    if ((end - beg) <= 8 && ac.cnt < 8) {
+                    const double rem_budget_sec = best_cost - g_online_dual.weights[h];
+                    if (rem_budget_sec <= 0.0) continue;
+                    const uint32_t limit_cs = (rem_budget_sec < 4.0e7)
+                        ? static_cast<uint32_t>(std::ceil(rem_budget_sec * 100.0))
+                        : traffic::router::CchElimTreeRouter::kInfDist;
+                    d_cs = g_online_dual.cch_router.QueryFromPreparedBackward(ws, h, limit_cs);
+                    if ((end - beg) <= 8 && ac.cnt < 8 && d_cs < limit_cs) {
                       ac.h[ac.cnt] = h;
                       ac.d[ac.cnt] = d_cs;
                       ++ac.cnt;
@@ -4306,6 +4342,7 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
                         g_online_dual.q_eff_vec[h] > 0.0) {
                       const double v_coeff = (virtual_res == 2) ? 1.0 : 2.0;
                       v_pen = v_coeff * static_cast<double>(g_online_dual.divert_cnt[h]) / g_online_dual.q_eff_vec[h];
+                      if (v_pen > 0.0) any_vpen = true;
                     }
                     double cost = static_cast<double>(d_cs) * 0.01 + g_online_dual.weights[h] + v_pen;
                     if (cost < best_cost) {
@@ -4316,6 +4353,8 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
                 }
                 if (best_h != UINT32_MAX) {
                   local_cands.push_back(DetourCand{id, cur_e, best_h, dest});
+                } else if (!any_vpen && (end - beg) <= 8) {
+                  ac.no_detour = 1;
                 }
               }
             }
