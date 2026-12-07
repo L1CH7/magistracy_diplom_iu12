@@ -211,7 +211,7 @@ class CchElimTreeRouter {
       for (uint32_t l = 0; l <= max_level_; ++l) {
         uint32_t l0 = level_nodes_off_[l];
         uint32_t l1 = level_nodes_off_[l + 1];
-#pragma omp parallel for schedule(dynamic, 16) num_threads(eff_threads) if ((l1 - l0) > 512 && eff_threads > 1)
+#pragma omp parallel for schedule(dynamic, 8) num_threads(num_threads) if ((l1 - l0) > 256 && num_threads > 1)
         for (uint32_t idx = l0; idx < l1; ++idx) {
           uint32_t v = level_nodes_[idx];
           if (!dirty_node_[v]) continue;
@@ -221,6 +221,7 @@ class CchElimTreeRouter {
             uint64_t best_down = down_packed_[k];
             uint32_t t0 = lt_off_[k], t1 = lt_off_[k + 1];
             for (uint32_t t = t0; t < t1; ++t) {
+              if (t + 4 < t1) __builtin_prefetch(&lt_data_[t + 4], 0, 1);
               const auto& tri = lt_data_[t];
               uint32_t u_to_v = UnpackDist(up_packed_[tri.i]);
               uint32_t v_to_u = UnpackDist(down_packed_[tri.i]);
