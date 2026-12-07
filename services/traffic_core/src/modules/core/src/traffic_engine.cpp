@@ -4198,6 +4198,34 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
             agent_cch_cache.resize(n_agents);
           }
           const uint64_t cur_epoch = g_online_dual.cch_epoch;
+          constexpr size_t kSharedCacheSize = 1u << 20;
+          constexpr size_t kSharedCacheMask = kSharedCacheSize - 1u;
+          static std::vector<std::atomic<uint64_t>> shared_dist_cache;
+          static uint64_t shared_cache_epoch = UINT64_MAX;
+          if (shared_dist_cache.size() != kSharedCacheSize) {
+            shared_dist_cache = std::vector<std::atomic<uint64_t>>(kSharedCacheSize);
+            for (auto& s : shared_dist_cache) s.store(0ULL, std::memory_order_relaxed);
+            shared_cache_epoch = cur_epoch;
+          } else if (shared_cache_epoch != cur_epoch) {
+            for (auto& s : shared_dist_cache) s.store(0ULL, std::memory_order_relaxed);
+            shared_cache_epoch = cur_epoch;
+          }
+          auto query_dist_shared = [&](auto& ws_ref, uint32_t src_e, uint32_t dst_e) -> uint32_t {
+            if (src_e < (1u << 19) && dst_e < (1u << 19)) {
+              const uint64_t key = (static_cast<uint64_t>(src_e) << 19) | static_cast<uint64_t>(dst_e);
+              const uint64_t idx = ((key * 0x9e3779b97f4a7c15ULL) >> 44) & kSharedCacheMask;
+              const uint64_t val = shared_dist_cache[idx].load(std::memory_order_relaxed);
+              if (val != 0ULL && ((val >> 26) == key)) {
+                const uint32_t d_enc = static_cast<uint32_t>(val & ((1ULL << 26) - 1ULL));
+                return (d_enc == ((1u << 26) - 1u)) ? traffic::router::CchElimTreeRouter::kInfDist : d_enc;
+              }
+              const uint32_t d_res = g_online_dual.cch_router.QueryDistance(ws_ref, src_e, dst_e);
+              const uint32_t d_enc = (d_res >= ((1u << 26) - 1u)) ? ((1u << 26) - 1u) : d_res;
+              shared_dist_cache[idx].store((key << 26) | static_cast<uint64_t>(d_enc), std::memory_order_relaxed);
+              return d_res;
+            }
+            return g_online_dual.cch_router.QueryDistance(ws_ref, src_e, dst_e);
+          };
           static const bool queue_fork_reroute = []() {
             const char* qf = std::getenv("TRAFFIC_QUEUE_FORK_REROUTE");
             return qf && std::string(qf) == "1";
@@ -4258,7 +4286,7 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
                 const uint32_t dest = route.back();
                 auto& ac = agent_cch_cache[id];
                 const bool cache_hit = (ac.epoch == cur_epoch && ac.cur_e == cur_e && ac.orig_next == orig_next && (end - beg) <= 8);
-                uint32_t d_orig = cache_hit ? ac.d_orig : g_online_dual.cch_router.QueryDistance(ws, orig_next, dest);
+                uint32_t d_orig = cache_hit ? ac.d_orig : query_dist_shared(ws, orig_next, dest);
                 if (!cache_hit && (end - beg) <= 8) {
                   ac.epoch = cur_epoch;
                   ac.cur_e = cur_e;
@@ -4281,13 +4309,13 @@ void TrafficEngine::StepStrictPriorityRoundV2(data_provider::PhysicsContext &ctx
                       if (ac.h[ci] == h) { d_cs = ac.d[ci]; break; }
                     }
                     if (d_cs == traffic::router::CchElimTreeRouter::kInfDist && ac.cnt < 8) {
-                      d_cs = g_online_dual.cch_router.QueryDistance(ws, h, dest);
+                      d_cs = query_dist_shared(ws, h, dest);
                       ac.h[ac.cnt] = h;
                       ac.d[ac.cnt] = d_cs;
                       ++ac.cnt;
                     }
                   } else {
-                    d_cs = g_online_dual.cch_router.QueryDistance(ws, h, dest);
+                    d_cs = query_dist_shared(ws, h, dest);
                     if ((end - beg) <= 8 && ac.cnt < 8) {
                       ac.h[ac.cnt] = h;
                       ac.d[ac.cnt] = d_cs;
