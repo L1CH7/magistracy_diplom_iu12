@@ -17,7 +17,7 @@ class CchElimTreeRouter {
   static constexpr uint32_t kNoMid = 0xFFFFFFFFU;
 
   struct QueryWorkspace {
-    std::vector<uint32_t> dist_f, dist_b;
+    std::vector<uint32_t> dist_f, dist_b, dist_f2;
     std::vector<uint32_t> stamp_f, stamp_b;
     std::vector<uint32_t> parent_f, parent_b;
     std::vector<uint32_t> fwd_chain, bwd_chain;
@@ -27,6 +27,7 @@ class CchElimTreeRouter {
     void Init(uint32_t n) {
       dist_f.assign(n, kInfDist);
       dist_b.assign(n, kInfDist);
+      dist_f2.assign(n, kInfDist);
       stamp_f.assign(n, 0);
       stamp_b.assign(n, 0);
       parent_f.assign(n, UINT32_MAX);
@@ -282,13 +283,16 @@ class CchElimTreeRouter {
     }
     }
 
-    if (up_dist_.size() != up_packed_.size()) {
-      up_dist_.resize(up_packed_.size());
-      down_dist_.resize(down_packed_.size());
+    if (up_edges_.size() != up_packed_.size()) {
+      up_edges_.resize(up_packed_.size());
+      down_edges_.resize(down_packed_.size());
     }
-    for (size_t idx = 0; idx < up_packed_.size(); ++idx) {
-      up_dist_[idx] = UnpackDist(up_packed_[idx]);
-      down_dist_[idx] = UnpackDist(down_packed_[idx]);
+    const size_t n_up_p = up_packed_.size();
+#pragma omp parallel for schedule(static) num_threads(num_threads) if (num_threads > 1 && n_up_p > 8192)
+    for (size_t idx = 0; idx < n_up_p; ++idx) {
+      const uint32_t t_v = up_tgt_[idx];
+      up_edges_[idx] = {t_v, UnpackDist(up_packed_[idx])};
+      down_edges_[idx] = {t_v, UnpackDist(down_packed_[idx])};
     }
 
     static const bool self_check = []() {
@@ -362,54 +366,167 @@ class CchElimTreeRouter {
   }
 
   void PrepareBackward(QueryWorkspace& ws, uint32_t t_raw) const {
-    uint32_t t = rank_[t_raw];
-    ws.cur_stamp_b++;
-    const uint32_t stb = ws.cur_stamp_b;
-    for (uint32_t u = t; u != UINT32_MAX; u = elim_parent_[u]) {
-      ws.stamp_b[u] = stb;
-      ws.dist_b[u] = kInfDist;
+    const uint32_t t = rank_[t_raw];
+    const uint32_t stb = ++ws.cur_stamp_b;
+    const uint32_t* __restrict ep = elim_parent_.data();
+    const uint32_t* __restrict uo = up_off_.data();
+    const CchEdge* __restrict de = down_edges_.data();
+    uint32_t* __restrict sb = ws.stamp_b.data();
+    uint32_t* __restrict db = ws.dist_b.data();
+    ws.bwd_chain.clear();
+    for (uint32_t u = t; u != UINT32_MAX; u = ep[u]) {
+      ws.bwd_chain.push_back(u);
+      sb[u] = stb;
+      db[u] = kInfDist;
     }
-    ws.dist_b[t] = 0;
-    for (uint32_t u = t; u != UINT32_MAX; u = elim_parent_[u]) {
-      uint32_t p = elim_parent_[u];
-      if (p != UINT32_MAX) __builtin_prefetch(&down_dist_[up_off_[p]], 0, 1);
-      uint32_t du = ws.dist_b[u];
+    db[t] = 0;
+    const size_t n_ch = ws.bwd_chain.size();
+    const uint32_t* __restrict ch = ws.bwd_chain.data();
+    for (size_t i = 0; i < n_ch; ++i) {
+      const uint32_t u = ch[i];
+      if (i + 2 < n_ch) __builtin_prefetch(&de[uo[ch[i + 2]]], 0, 1);
+      const uint32_t du = db[u];
       if (du >= kInfDist) continue;
-      for (uint32_t e = up_off_[u]; e < up_off_[u + 1]; ++e) {
-        uint32_t v = up_tgt_[e];
-        uint32_t nd = du + down_dist_[e];
-        ws.dist_b[v] = (nd < ws.dist_b[v]) ? nd : ws.dist_b[v];
+      const uint32_t eb = uo[u];
+      const uint32_t ee = uo[u + 1];
+      for (uint32_t e = eb; e < ee; ++e) {
+        const CchEdge edge = de[e];
+        const uint32_t nd = du + edge.dist;
+        if (nd < db[edge.tgt]) db[edge.tgt] = nd;
       }
     }
   }
 
   uint32_t QueryFromPreparedBackward(QueryWorkspace& ws, uint32_t s_raw,
                                      uint32_t limit_cs = kInfDist) const {
-    uint32_t s = rank_[s_raw];
-    ws.cur_stamp++;
-    const uint32_t st = ws.cur_stamp;
+    const uint32_t s = rank_[s_raw];
     const uint32_t stb = ws.cur_stamp_b;
-    for (uint32_t u = s; u != UINT32_MAX; u = elim_parent_[u]) {
-      ws.stamp_f[u] = st;
-      ws.dist_f[u] = kInfDist;
-    }
-    ws.dist_f[s] = 0;
+    const uint32_t* __restrict ep = elim_parent_.data();
+    const uint32_t* __restrict uo = up_off_.data();
+    const CchEdge* __restrict ue = up_edges_.data();
+    const uint32_t* __restrict sb = ws.stamp_b.data();
+    const uint32_t* __restrict db = ws.dist_b.data();
+    uint32_t* __restrict df = ws.dist_f.data();
+    df[s] = 0;
     uint32_t best_dist = limit_cs;
-    for (uint32_t u = s; u != UINT32_MAX; u = elim_parent_[u]) {
-      uint32_t p = elim_parent_[u];
-      if (p != UINT32_MAX) __builtin_prefetch(&up_dist_[up_off_[p]], 0, 1);
-      uint32_t du = ws.dist_f[u];
+    for (uint32_t u = s; u != UINT32_MAX; u = ep[u]) {
+      const uint32_t p = ep[u];
+      if (p != UINT32_MAX) __builtin_prefetch(&ue[uo[p]], 0, 1);
+      const uint32_t du = df[u];
+      df[u] = kInfDist;
       if (du >= best_dist) continue;
-      if (ws.stamp_b[u] == stb && du + ws.dist_b[u] < best_dist) {
-        best_dist = du + ws.dist_b[u];
+      if (sb[u] == stb) {
+        const uint32_t cand = du + db[u];
+        if (cand < best_dist) best_dist = cand;
       }
-      for (uint32_t e = up_off_[u]; e < up_off_[u + 1]; ++e) {
-        uint32_t v = up_tgt_[e];
-        uint32_t nd = du + up_dist_[e];
-        ws.dist_f[v] = (nd < ws.dist_f[v]) ? nd : ws.dist_f[v];
+      const uint32_t eb = uo[u];
+      const uint32_t ee = uo[u + 1];
+      for (uint32_t e = eb; e < ee; ++e) {
+        const CchEdge edge = ue[e];
+        const uint32_t nd = du + edge.dist;
+        if (nd < df[edge.tgt]) df[edge.tgt] = nd;
       }
     }
     return best_dist;
+  }
+
+  void QueryFromPreparedBackward2(QueryWorkspace& ws, uint32_t s0_raw, uint32_t s1_raw,
+                                  uint32_t& out_d0, uint32_t& out_d1) const {
+    uint32_t u0 = rank_[s0_raw];
+    uint32_t u1 = rank_[s1_raw];
+    const uint32_t stb = ws.cur_stamp_b;
+    const uint32_t* __restrict ep = elim_parent_.data();
+    const uint32_t* __restrict uo = up_off_.data();
+    const CchEdge* __restrict ue = up_edges_.data();
+    const uint32_t* __restrict sb = ws.stamp_b.data();
+    const uint32_t* __restrict db = ws.dist_b.data();
+    uint32_t* __restrict df0 = ws.dist_f.data();
+    uint32_t* __restrict df1 = ws.dist_f2.data();
+    df0[u0] = 0;
+    df1[u1] = 0;
+    uint32_t b0 = kInfDist;
+    uint32_t b1 = kInfDist;
+    while (u0 != u1) {
+      if (u0 < u1) {
+        const uint32_t du = df0[u0];
+        df0[u0] = kInfDist;
+        if (du < b0) {
+          if (sb[u0] == stb) {
+            const uint32_t cand = du + db[u0];
+            if (cand < b0) b0 = cand;
+          }
+          const uint32_t eb = uo[u0], ee = uo[u0 + 1];
+          for (uint32_t e = eb; e < ee; ++e) {
+            const CchEdge edge = ue[e];
+            const uint32_t nd = du + edge.dist;
+            if (nd < df0[edge.tgt]) df0[edge.tgt] = nd;
+          }
+        }
+        u0 = ep[u0];
+      } else {
+        const uint32_t du = df1[u1];
+        df1[u1] = kInfDist;
+        if (du < b1) {
+          if (sb[u1] == stb) {
+            const uint32_t cand = du + db[u1];
+            if (cand < b1) b1 = cand;
+          }
+          const uint32_t eb = uo[u1], ee = uo[u1 + 1];
+          for (uint32_t e = eb; e < ee; ++e) {
+            const CchEdge edge = ue[e];
+            const uint32_t nd = du + edge.dist;
+            if (nd < df1[edge.tgt]) df1[edge.tgt] = nd;
+          }
+        }
+        u1 = ep[u1];
+      }
+    }
+    for (uint32_t u = u0; u != UINT32_MAX; u = ep[u]) {
+      const uint32_t p = ep[u];
+      if (p != UINT32_MAX) __builtin_prefetch(&ue[uo[p]], 0, 1);
+      const uint32_t d0 = df0[u];
+      const uint32_t d1 = df1[u];
+      df0[u] = kInfDist;
+      df1[u] = kInfDist;
+      const bool a0 = (d0 < b0);
+      const bool a1 = (d1 < b1);
+      if (!a0 && !a1) continue;
+      if (sb[u] == stb) {
+        const uint32_t dbu = db[u];
+        if (a0) {
+          const uint32_t c0 = d0 + dbu;
+          if (c0 < b0) b0 = c0;
+        }
+        if (a1) {
+          const uint32_t c1 = d1 + dbu;
+          if (c1 < b1) b1 = c1;
+        }
+      }
+      const uint32_t eb = uo[u], ee = uo[u + 1];
+      if (a0 && a1) {
+        for (uint32_t e = eb; e < ee; ++e) {
+          const CchEdge edge = ue[e];
+          const uint32_t n0 = d0 + edge.dist;
+          const uint32_t n1 = d1 + edge.dist;
+          if (n0 < df0[edge.tgt]) df0[edge.tgt] = n0;
+          if (n1 < df1[edge.tgt]) df1[edge.tgt] = n1;
+        }
+      } else if (a0) {
+        for (uint32_t e = eb; e < ee; ++e) {
+          const CchEdge edge = ue[e];
+          const uint32_t n0 = d0 + edge.dist;
+          if (n0 < df0[edge.tgt]) df0[edge.tgt] = n0;
+        }
+      } else {
+        for (uint32_t e = eb; e < ee; ++e) {
+          const CchEdge edge = ue[e];
+          const uint32_t n1 = d1 + edge.dist;
+          if (n1 < df1[edge.tgt]) df1[edge.tgt] = n1;
+        }
+      }
+    }
+    out_d0 = b0;
+    out_d1 = b1;
   }
 
   // Lazy unpacking: returns next hop segment ID in original numbering, or UINT32_MAX if unreachable
@@ -598,7 +715,8 @@ class CchElimTreeRouter {
   std::vector<uint32_t> rank_, inv_rank_;
   std::vector<uint32_t> up_off_, up_tgt_, elim_parent_;
   std::vector<uint64_t> up_packed_, down_packed_;
-  mutable std::vector<uint32_t> up_dist_, down_dist_;
+  struct CchEdge { uint32_t tgt; uint32_t dist; };
+  mutable std::vector<CchEdge> up_edges_, down_edges_;
   struct LowerTri { uint32_t u, i, j; };
   mutable std::vector<uint32_t> lt_off_;
   mutable std::vector<LowerTri> lt_data_;
@@ -680,12 +798,13 @@ class CchElimTreeRouter {
 
     for (uint32_t u = s; u != UINT32_MAX; u = elim_parent_[u]) {
       uint32_t p = elim_parent_[u];
-      if (p != UINT32_MAX) __builtin_prefetch(&up_dist_[up_off_[p]], 0, 1);
+      if (p != UINT32_MAX) __builtin_prefetch(&up_edges_[up_off_[p]], 0, 1);
       uint32_t du = ws.dist_f[u];
       if (du >= kInfDist) continue;
       for (uint32_t e = up_off_[u]; e < up_off_[u + 1]; ++e) {
-        uint32_t v = up_tgt_[e];
-        uint32_t nd = du + up_dist_[e];
+        const CchEdge edge = up_edges_[e];
+        uint32_t v = edge.tgt;
+        uint32_t nd = du + edge.dist;
         if (!track_parent) {
           ws.dist_f[v] = (nd < ws.dist_f[v]) ? nd : ws.dist_f[v];
         } else if (nd < ws.dist_f[v]) {
@@ -706,7 +825,7 @@ class CchElimTreeRouter {
     meet_node = UINT32_MAX;
     for (uint32_t u = t; u != UINT32_MAX; u = elim_parent_[u]) {
       uint32_t p = elim_parent_[u];
-      if (p != UINT32_MAX) __builtin_prefetch(&down_dist_[up_off_[p]], 0, 1);
+      if (p != UINT32_MAX) __builtin_prefetch(&down_edges_[up_off_[p]], 0, 1);
       uint32_t du = ws.dist_b[u];
       if (du >= best_dist) continue;
       if (ws.stamp_f[u] == st && ws.dist_f[u] + du < best_dist) {
@@ -714,8 +833,9 @@ class CchElimTreeRouter {
         meet_node = u;
       }
       for (uint32_t e = up_off_[u]; e < up_off_[u + 1]; ++e) {
-        uint32_t v = up_tgt_[e];
-        uint32_t nd = du + down_dist_[e];
+        const CchEdge edge = down_edges_[e];
+        uint32_t v = edge.tgt;
+        uint32_t nd = du + edge.dist;
         if (!track_parent) {
           ws.dist_b[v] = (nd < ws.dist_b[v]) ? nd : ws.dist_b[v];
         } else if (nd < ws.dist_b[v]) {
@@ -724,6 +844,7 @@ class CchElimTreeRouter {
         }
       }
     }
+    for (uint32_t u = s; u != UINT32_MAX; u = elim_parent_[u]) ws.dist_f[u] = kInfDist;
     return best_dist;
   }
 
