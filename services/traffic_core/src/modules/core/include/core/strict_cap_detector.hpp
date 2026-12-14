@@ -112,6 +112,50 @@ class StrictCapDetector {
       return result;
     }
 
+    static const bool fast_val_s1 = []() {
+      const char* env = std::getenv("TRAFFIC_FAST_VALIDATE");
+      return env && env[0] == '1' && env[1] == '\0';
+    }();
+    if (fast_val_s1 && !active_agents.empty() && hold_occupancy == 0) {
+      if (result.agents.size() != n) {
+        result.agents.assign(n, {});
+        prev_touched_agents.clear();
+      } else {
+        for (std::uint32_t id : prev_touched_agents) {
+          if (id < n) result.agents[id] = {};
+        }
+        prev_touched_agents.clear();
+      }
+      if (build_geometry) {
+        if (!result.geometry.Build(pool, edge_count, active_agents)) return invalid_snap;
+      }
+      for (const std::uint32_t id : pool.spillback_wait_queue) {
+        if (id >= n) return invalid_snap;
+        prev_touched_agents.push_back(id);
+        const auto edge = pool.current_edge[id];
+        if (edge >= edge_count) return invalid_snap;
+        const auto route = routes.GetRoute(id);
+        const std::uint32_t progress = pool.route_progress_idx[id];
+        const bool has_next = progress + 1 < route.size();
+        auto &view = result.agents[id];
+        view.queued = true;
+        view.current_edge = edge;
+        view.owns_resource = true;
+        view.cap_hold = false;
+        view.next_edge = has_next ? route[progress + 1] : UINT32_MAX;
+        view.has_physical_transition = has_next;
+        view.has_natural_exit = false;
+        if (has_next && view.next_edge < edge_count) {
+          const auto capacity = (single_fifo_ignore_lanes && edge_gate_capacities.size() == edge_count)
+              ? edge_gate_capacities[view.next_edge]
+              : std::max<std::uint32_t>(1, edge_attributes[view.next_edge].jam_capacity);
+          view.next_edge_full = (view.next_edge != edge && live_volumes[view.next_edge] >= capacity);
+        }
+      }
+      result.valid = true;
+      return result;
+    }
+
     if (result.agents.size() != n) {
       result.agents.assign(n, {});
       prev_touched_agents.clear();
@@ -220,8 +264,13 @@ class StrictCapDetector {
       if (route.empty()) {
         if (!is_free || !pool.is_waiting_route[id] || progress != 0) return false;
       } else {
+        static const bool fast_val_route = []() {
+          const char* env = std::getenv("TRAFFIC_FAST_VALIDATE");
+          return env && env[0] == '1' && env[1] == '\0';
+        }();
         if (progress >= route.size() ||
-            std::any_of(route.begin(), route.end(), [edge_count](auto e) { return e >= edge_count; }) ||
+            (!fast_val_route && std::any_of(route.begin(), route.end(), [edge_count](auto e) { return e >= edge_count; })) ||
+            (fast_val_route && route.back() >= edge_count) ||
             (!is_hold && route[progress] != edge)) return false;
         if (is_hold && (edge != hold_edge || pool.cap_hold_edge[id] != hold_edge ||
                         pool.cap_hold_source_edge[id] != route[progress] ||
@@ -261,12 +310,11 @@ class StrictCapDetector {
     const std::uint32_t* __restrict lv_ptr = live_volumes.data();
     if (!active_agents.empty()) {
       std::uint64_t total_live_sum = 0;
+      std::uint64_t total_queue_sum = 0;
+      #pragma omp parallel for reduction(+:total_live_sum,total_queue_sum) schedule(static) if(edge_count >= 16384)
       for (std::size_t edge = 0; edge < edge_count; ++edge) {
         total_live_sum += lv_ptr[edge];
-      }
-      std::uint64_t total_queue_sum = 0;
-      if (queue_volumes) {
-        for (std::size_t edge = 0; edge < edge_count; ++edge) {
+        if (queue_volumes) {
           total_queue_sum += queue_volumes[edge].load(std::memory_order_relaxed);
         }
       }

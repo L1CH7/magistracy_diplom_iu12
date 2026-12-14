@@ -1,11 +1,15 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
+#include <algorithm>
+#include <array>
 #include <vector>
 #include <iostream>
 #include <random>
 #include <chrono>
 #include <atomic>
 #include <thread>
+#include <latch>
+#include <barrier>
 
 #include "router/compute/td_alt_router.hpp"
 #include "router/control/volume_manager.hpp"
@@ -22,6 +26,143 @@
 #include "decision_engine/mpr_engine.hpp"
 
 using namespace traffic;
+using namespace traffic::router::compute;
+using namespace traffic::data_provider;
+using namespace traffic::decision_engine;
+
+TEST_CASE("ThreadPool closes admission atomically and resolves accepted tasks") {
+    traffic::core::ThreadPool pool(1);
+    std::latch task_started(1);
+    std::latch release_task(1);
+    std::atomic<int> executed{0};
+    std::atomic<int> cancelled{0};
+    std::atomic<bool> accepted{false};
+
+    std::thread enqueue_thread([&] {
+        accepted.store(pool.Enqueue([&] {
+            task_started.count_down();
+            release_task.wait();
+            executed.fetch_add(1);
+        }, [&] { cancelled.fetch_add(1); }), std::memory_order_release);
+    });
+    enqueue_thread.join();
+    CHECK(accepted.load(std::memory_order_acquire));
+    task_started.wait();
+    CHECK(pool.PendingTasks() == 1);
+
+    std::thread stopper([&] { pool.Stop(); });
+    pool.WaitUntilClosed();
+    std::atomic<bool> second_accepted{true};
+    std::thread late_submitter([&] {
+        second_accepted.store(pool.Enqueue([&] { executed.fetch_add(100); },
+                                           [&] { cancelled.fetch_add(100); }),
+                             std::memory_order_release);
+    });
+    late_submitter.join();
+    CHECK_FALSE(second_accepted.load(std::memory_order_acquire));
+    CHECK(pool.PendingTasks() == 1);
+    release_task.count_down();
+    stopper.join();
+
+    CHECK(executed.load() + cancelled.load() == 1);
+    CHECK(executed.load() <= 1);
+    CHECK(pool.PendingTasks() == 0);
+    pool.Stop();
+    CHECK(pool.PendingTasks() == 0);
+}
+
+TEST_CASE("ThreadPool stopping paused pool resolves task exactly once") {
+    traffic::core::ThreadPool pool(1);
+    std::atomic<int> executed{0};
+    std::atomic<int> cancelled{0};
+    pool.SetPaused(true);
+    CHECK(pool.Enqueue([&] { executed.fetch_add(1); }, [&] { cancelled.fetch_add(1); }));
+    CHECK(pool.PendingTasks() == 1);
+    pool.Stop();
+    CHECK(executed.load() + cancelled.load() == 1);
+    CHECK(pool.PendingTasks() == 0);
+    CHECK_FALSE(pool.Enqueue([&] { executed.fetch_add(100); }, [&] { cancelled.fetch_add(100); }));
+    pool.Stop();
+    CHECK(executed.load() + cancelled.load() == 1);
+    CHECK(pool.PendingTasks() == 0);
+}
+
+TEST_CASE("ThreadPool admission race with Stop resolves each accepted request") {
+    for (int iteration = 0; iteration < 16; ++iteration) {
+        traffic::core::ThreadPool pool(1);
+        std::barrier start_gate(3);
+        std::atomic<bool> accepted{false};
+        std::atomic<int> executed{0};
+        std::atomic<int> cancelled{0};
+
+        std::thread submitter([&] {
+            start_gate.arrive_and_wait();
+            accepted.store(pool.Enqueue([&] { executed.fetch_add(1); },
+                                         [&] { cancelled.fetch_add(1); }),
+                           std::memory_order_release);
+        });
+        std::thread stopper([&] {
+            start_gate.arrive_and_wait();
+            pool.Stop();
+        });
+        start_gate.arrive_and_wait();
+        submitter.join();
+        stopper.join();
+
+        const int outcomes = executed.load() + cancelled.load();
+        CHECK(pool.PendingTasks() == 0);
+        if (accepted.load(std::memory_order_acquire)) {
+            CHECK(outcomes == 1);
+        } else {
+            CHECK(outcomes == 0);
+        }
+    }
+}
+
+TEST_CASE("ThreadPool destructor resolves paused accepted work") {
+    std::atomic<int> executed{0};
+    std::atomic<int> cancelled{0};
+    {
+        traffic::core::ThreadPool pool(1);
+        pool.SetPaused(true);
+        REQUIRE(pool.Enqueue([&] { executed.fetch_add(1); },
+                             [&] { cancelled.fetch_add(1); }));
+        CHECK(pool.PendingTasks() == 1);
+    }
+    CHECK(executed.load() + cancelled.load() == 1);
+}
+
+TEST_CASE("ThreadPool ClearTasks cancels queued work without completing running work") {
+    traffic::core::ThreadPool pool(1);
+    std::latch running_started(1);
+    std::latch release_running(1);
+    std::atomic<int> running_executed{0};
+    std::atomic<int> queued_executed{0};
+    std::atomic<int> queued_cancelled{0};
+
+    REQUIRE(pool.Enqueue([&] {
+        running_started.count_down();
+        release_running.wait();
+        running_executed.fetch_add(1);
+    }));
+    running_started.wait();
+    REQUIRE(pool.Enqueue([&] { queued_executed.fetch_add(1); },
+                         [&] { queued_cancelled.fetch_add(1); }));
+    CHECK(pool.PendingTasks() == 2);
+
+    pool.ClearTasks();
+    CHECK(queued_cancelled.load() == 1);
+    CHECK(queued_executed.load() == 0);
+    CHECK(running_executed.load() == 0);
+    CHECK(pool.PendingTasks() == 1);
+
+    release_running.count_down();
+    pool.WaitForAll();
+    CHECK(running_executed.load() == 1);
+    CHECK(queued_cancelled.load() == 1);
+    CHECK(pool.PendingTasks() == 0);
+    pool.Stop();
+}
 
 // Глобальный путь к данным для бенчмарка
 static std::string g_data_dir = "";
@@ -37,16 +178,24 @@ TEST_CASE("Traffic Core Routing & Volume Management Functional Test") {
     GraphView view{row_ptr, col_ind, weights};
     uint32_t num_nodes = 4;
 
-    PenaltyScale k_magic[] = {0, 100000, 100000, 0}; 
     EdgeWeight mpr_penalty[] = {0, 0, 0, 0};
 
     router::compute::TdAltRouter router(view, num_nodes);
     router::control::VolumeManager vol_manager(num_nodes);
+    std::array<ExtendedAttributes, 4> edge_attrs{};
+    for (auto& attrs : edge_attrs) {
+        attrs.t_free_base = 100.0f;
+        attrs.visual_capacity = 10;
+        attrs.jam_capacity = 100;
+        attrs.highway_class = 6;
+    }
+    const router::compute::TrafficCostInputs traffic_inputs{
+        vol_manager.data(), edge_attrs.data(), nullptr, 1, mpr_penalty};
     AbsoluteTime start_time = 0;
 
     SUBCASE("1. Free Flow Routing (Traffic = false)") {
         MESSAGE("Testing A* Free Flow Routing on 4-node linear graph (0->1->2->3)");
-        auto res = router.Route<false, false>(0, 3, start_time, nullptr, nullptr, nullptr);
+        auto res = router.RouteFreeFlow(0, 3, start_time);
         
         CHECK(res.total_weight == 300);
         CHECK(res.path == std::vector<NodeID>{0, 1, 2, 3});
@@ -56,9 +205,9 @@ TEST_CASE("Traffic Core Routing & Volume Management Functional Test") {
 
     SUBCASE("2. Dynamic Traffic with Empty Buckets") {
         MESSAGE("Testing Dynamic Traffic with zero occupancy in buckets...");
-        auto res = router.Route<true, false>(0, 3, start_time, vol_manager.data(), k_magic, mpr_penalty);
-        CHECK(res.total_weight == 300);
-        MESSAGE("  [Result] Path weight remains 300s (No congestion)");
+        auto res = router.RouteTraffic(0, 3, start_time, traffic_inputs);
+        REQUIRE(res.has_value());
+        CHECK(res->total_weight == 300);
     }
 
     SUBCASE("3. Dynamic Traffic with Congestion (BPR Penalty)") {
@@ -67,9 +216,24 @@ TEST_CASE("Traffic Core Routing & Volume Management Functional Test") {
         std::vector<AbsoluteTime> sim_etas = {50, 150}; 
         for(int i = 0; i < 50; ++i) vol_manager.book_route(sim_path, sim_etas);
 
-        auto res = router.Route<true, false>(0, 3, start_time, vol_manager.data(), k_magic, mpr_penalty);
-        CHECK(res.total_weight > 300);
-        MESSAGE("  [Result] Congested route weight: ", res.total_weight, "s (Expected > 300s)");
+        auto res = router.RouteTraffic(0, 3, start_time, traffic_inputs);
+        REQUIRE(res.has_value());
+        const auto occupancy_at = [&vol_manager](EdgeID edge, AbsoluteTime time) {
+            const auto epoch = router::compute::bucket_epoch(time);
+            const auto next_epoch = epoch + 1;
+            const float v0 = vol_manager.data()[edge].load_epoch(epoch);
+            const float v1 = vol_manager.data()[edge].has_epoch(next_epoch)
+                ? vol_manager.data()[edge].load_epoch(next_epoch) : v0;
+            const float phase = static_cast<float>(router::compute::bucket_phase_numerator(time)) /
+                static_cast<float>(router::compute::BUCKET_WIDTH_NUMERATOR);
+            return v0 + (v1 - v0) * std::clamp(phase, 0.0f, 1.0f);
+        };
+        const auto edge_1 = physics::RoundRoutingSeconds(physics::ComputeRoutingEdgeCost(
+            occupancy_at(1, start_time), weights[0], &edge_attrs[1]).tau_phys_sec);
+        const auto arrival_edge_2 = start_time + edge_1;
+        const auto edge_2 = physics::RoundRoutingSeconds(physics::ComputeRoutingEdgeCost(
+            occupancy_at(2, arrival_edge_2), weights[1], &edge_attrs[2]).tau_phys_sec);
+        CHECK(res->total_weight == 100 + edge_1 + edge_2);
     }
 
     SUBCASE("4. Volume Manager Time Advancement (Ring Buffer Clear)") {
@@ -79,10 +243,11 @@ TEST_CASE("Traffic Core Routing & Volume Management Functional Test") {
         for(int i = 0; i < 50; ++i) vol_manager.book_route(sim_path, sim_etas);
 
         vol_manager.advance_time(0, 400);
-        auto res = router.Route<true, false>(0, 3, 400, vol_manager.data(), k_magic, mpr_penalty);
+        auto res = router.RouteTraffic(0, 3, 400, traffic_inputs);
+        REQUIRE(res.has_value());
         
-        CHECK(res.total_weight == 300);
-        CHECK(res.etas.back() == 700);
+        CHECK(res->total_weight == 300);
+        CHECK(res->etas.back() == 700);
         MESSAGE("  [Result] Old traffic cleared. Route weight back to 300s.");
     }
 
@@ -92,8 +257,9 @@ TEST_CASE("Traffic Core Routing & Volume Management Functional Test") {
         for(int i = 0; i < 10; ++i) vol_manager.book_route(sim_path, sim_etas);
         for(int i = 0; i < 10; ++i) vol_manager.unbook_route(sim_path, sim_etas);
 
-        auto res = router.Route<true, false>(0, 3, start_time, vol_manager.data(), k_magic, mpr_penalty);
-        CHECK(res.total_weight == 300);
+        auto res = router.RouteTraffic(0, 3, start_time, traffic_inputs);
+        REQUIRE(res.has_value());
+        CHECK(res->total_weight == 300);
     }
 }
 
@@ -584,6 +750,316 @@ TEST_CASE( "MPR Engine (Decision Engine) Functional Test" )
         CHECK( requests.size() == 2 ); // Only 2 requests should be allowed due to rate limiting
         MESSAGE("  [SUCCESS] Rate limiter successfully restricted requests to exactly 2 tokens.");
     }
+}
+
+TEST_CASE("Kinematics shadow clones remain isolated and deterministic") {
+    using namespace traffic::data_provider;
+
+    AgentPool master_pool;
+    master_pool.Allocate(1);
+    RouteArena master_arena;
+    const std::vector<EdgeID> route{0};
+    const std::vector<uint32_t> etas{0};
+    master_arena.UpdateRoute(0, route, etas);
+
+    master_pool.status[0] = AgentStatus::ACTIVE_FREE_FLOW;
+    master_pool.current_edge[0] = 0;
+    master_pool.pos_meters[0] = 9.5f;
+    master_pool.velocity_mps[0] = 10.0f;
+    master_pool.inv_edge_length_m[0] = 0.1f;
+
+    const AgentPool initial_pool = master_pool;
+    const RouteArena initial_arena = master_arena;
+    std::vector<uint32_t> master_live{1};
+    std::vector<uint32_t> master_max{1};
+    std::atomic<uint32_t> master_queue[1];
+    master_queue[0].store(0, std::memory_order_relaxed);
+    std::vector<uint32_t> master_completed;
+    uint64_t master_teleported = 0;
+    const auto initial_live = master_live;
+    const auto initial_max = master_max;
+    const uint32_t initial_queue = master_queue[0].load(std::memory_order_relaxed);
+    const auto initial_completed = master_completed;
+    const uint64_t initial_teleported = master_teleported;
+    const float shared_edge_lengths[1]{10.0f};
+    const EdgeWeight shared_static_weights[1]{1};
+    const traffic::ExtendedAttributes shared_edge_attributes[1]{
+        {36.0f, 1, 0, 1, 0, 10.0f, 1.0f, 0, 0.0f, 0.0f, 10, 10}};
+    const PenaltyScale shared_k_magic[1]{0};
+    PhysicsContext master_context;
+    master_context.live_volumes = master_live.data();
+    master_context.max_volumes = master_max.data();
+    master_context.queue_volumes = master_queue;
+    master_context.edge_lengths_m = shared_edge_lengths;
+    master_context.static_weights = shared_static_weights;
+    master_context.edge_attributes = shared_edge_attributes;
+    master_context.k_magic = shared_k_magic;
+    master_context.completed_agents_out = &master_completed;
+    master_context.teleported_jam_count_out = &master_teleported;
+
+    struct Clone {
+        AgentPool pool;
+        RouteArena arena;
+        std::vector<uint32_t> live_volumes{1};
+        std::vector<uint32_t> max_volumes{1};
+        std::atomic<uint32_t> queue_volumes[1];
+        std::vector<uint32_t> completed;
+        uint64_t teleported = 0;
+        const float* edge_lengths;
+        const EdgeWeight* static_weights;
+        const traffic::ExtendedAttributes* edge_attributes;
+        const PenaltyScale* k_magic;
+
+        Clone(const AgentPool& source_pool, const RouteArena& source_arena,
+              const float* shared_edge_lengths, const EdgeWeight* shared_static_weights,
+              const traffic::ExtendedAttributes* shared_edge_attributes,
+              const PenaltyScale* shared_k_magic)
+            : pool(source_pool), arena(source_arena), edge_lengths(shared_edge_lengths),
+              static_weights(shared_static_weights), edge_attributes(shared_edge_attributes),
+              k_magic(shared_k_magic) {
+            queue_volumes[0].store(0, std::memory_order_relaxed);
+        }
+
+        PhysicsContext Context() {
+            PhysicsContext context;
+            context.live_volumes = live_volumes.data();
+            context.max_volumes = max_volumes.data();
+            context.queue_volumes = queue_volumes;
+            context.edge_lengths_m = edge_lengths;
+            context.static_weights = static_weights;
+            context.edge_attributes = edge_attributes;
+            context.k_magic = k_magic;
+            context.current_time_sec = 1;
+            context.completed_agents_out = &completed;
+            context.deadlock_mitigation_enabled = false;
+            context.teleported_jam_count_out = &teleported;
+            return context;
+        }
+    };
+
+    Clone first(master_pool, master_arena, shared_edge_lengths, shared_static_weights,
+                shared_edge_attributes, shared_k_magic);
+    Clone second(master_pool, master_arena, shared_edge_lengths, shared_static_weights,
+                 shared_edge_attributes, shared_k_magic);
+    KinematicsSystem first_system(first.pool, first.arena);
+    KinematicsSystem second_system(second.pool, second.arena);
+
+    CHECK(first.pool.pos_meters.data() != second.pool.pos_meters.data());
+    CHECK(first.pool.velocity_mps.data() != second.pool.velocity_mps.data());
+    CHECK(first.pool.inv_edge_length_m.data() != second.pool.inv_edge_length_m.data());
+    CHECK(first.pool.current_edge.data() != second.pool.current_edge.data());
+    CHECK(first.pool.route_progress_idx.data() != second.pool.route_progress_idx.data());
+    CHECK(first.pool.edge_enter_time_sec.data() != second.pool.edge_enter_time_sec.data());
+    CHECK(first.pool.waypoints.data() != second.pool.waypoints.data());
+    CHECK(first.pool.total_waypoints.data() != second.pool.total_waypoints.data());
+    CHECK(first.pool.next_waypoint_idx.data() != second.pool.next_waypoint_idx.data());
+    CHECK(first.pool.status.data() != second.pool.status.data());
+    CHECK(first.pool.is_waiting_route.data() != second.pool.is_waiting_route.data());
+    CHECK(first.pool.in_queue.data() != second.pool.in_queue.data());
+    CHECK(first.pool.route_epoch.data() != second.pool.route_epoch.data());
+    CHECK(first.pool.home_edge.data() != second.pool.home_edge.data());
+    CHECK(first.pool.work_edge.data() != second.pool.work_edge.data());
+    CHECK(first.pool.population_type.data() != second.pool.population_type.data());
+    CHECK(first.pool.schedule_offset_sec.data() != second.pool.schedule_offset_sec.data());
+    CHECK(first.pool.spillback_start_time_sec.data() != second.pool.spillback_start_time_sec.data());
+    CHECK(first.pool.virtual_buffer_entry_time_sec.data() != second.pool.virtual_buffer_entry_time_sec.data());
+    CHECK(first.pool.virtual_buffer_edges_count.data() != second.pool.virtual_buffer_edges_count.data());
+    CHECK(&first.pool.spillback_wait_queue != &second.pool.spillback_wait_queue);
+    CHECK(&first.pool.virtual_buffer_queue != &second.pool.virtual_buffer_queue);
+    CHECK(&first.pool.transition_queue != &second.pool.transition_queue);
+    CHECK(first.arena.flat_edges.data() != second.arena.flat_edges.data());
+    CHECK(first.arena.flat_etas_sec.data() != second.arena.flat_etas_sec.data());
+    CHECK(first.arena.flat_exit_sec.data() != second.arena.flat_exit_sec.data());
+    CHECK(first.arena.agent_spans.data() != second.arena.agent_spans.data());
+    CHECK(first.live_volumes.data() != second.live_volumes.data());
+    CHECK(first.max_volumes.data() != second.max_volumes.data());
+    CHECK(&first.queue_volumes[0] != &second.queue_volumes[0]);
+    CHECK(&first.completed != &second.completed);
+    CHECK(&first.teleported != &second.teleported);
+    CHECK(first.edge_lengths == second.edge_lengths);
+    CHECK(first.static_weights == second.static_weights);
+    CHECK(first.edge_attributes == second.edge_attributes);
+    CHECK(first.k_magic == second.k_magic);
+    CHECK(first.edge_lengths == master_context.edge_lengths_m);
+    CHECK(first.static_weights == master_context.static_weights);
+    CHECK(first.edge_attributes == master_context.edge_attributes);
+    CHECK(first.k_magic == master_context.k_magic);
+
+    CHECK(first.pool.pos_meters.data() != master_pool.pos_meters.data());
+    CHECK(first.pool.velocity_mps.data() != master_pool.velocity_mps.data());
+    CHECK(first.pool.inv_edge_length_m.data() != master_pool.inv_edge_length_m.data());
+    CHECK(first.pool.current_edge.data() != master_pool.current_edge.data());
+    CHECK(first.pool.route_progress_idx.data() != master_pool.route_progress_idx.data());
+    CHECK(first.pool.edge_enter_time_sec.data() != master_pool.edge_enter_time_sec.data());
+    CHECK(first.pool.waypoints.data() != master_pool.waypoints.data());
+    CHECK(first.pool.total_waypoints.data() != master_pool.total_waypoints.data());
+    CHECK(first.pool.next_waypoint_idx.data() != master_pool.next_waypoint_idx.data());
+    CHECK(first.pool.status.data() != master_pool.status.data());
+    CHECK(first.pool.is_waiting_route.data() != master_pool.is_waiting_route.data());
+    CHECK(first.pool.in_queue.data() != master_pool.in_queue.data());
+    CHECK(first.pool.route_epoch.data() != master_pool.route_epoch.data());
+    CHECK(first.pool.home_edge.data() != master_pool.home_edge.data());
+    CHECK(first.pool.work_edge.data() != master_pool.work_edge.data());
+    CHECK(first.pool.population_type.data() != master_pool.population_type.data());
+    CHECK(first.pool.schedule_offset_sec.data() != master_pool.schedule_offset_sec.data());
+    CHECK(first.pool.spillback_start_time_sec.data() != master_pool.spillback_start_time_sec.data());
+    CHECK(first.pool.virtual_buffer_entry_time_sec.data() != master_pool.virtual_buffer_entry_time_sec.data());
+    CHECK(first.pool.virtual_buffer_edges_count.data() != master_pool.virtual_buffer_edges_count.data());
+    CHECK(&first.pool.spillback_wait_queue != &master_pool.spillback_wait_queue);
+    CHECK(&first.pool.virtual_buffer_queue != &master_pool.virtual_buffer_queue);
+    CHECK(&first.pool.transition_queue != &master_pool.transition_queue);
+    CHECK(first.arena.flat_edges.data() != master_arena.flat_edges.data());
+    CHECK(first.arena.flat_etas_sec.data() != master_arena.flat_etas_sec.data());
+    CHECK(first.arena.flat_exit_sec.data() != master_arena.flat_exit_sec.data());
+    CHECK(first.arena.agent_spans.data() != master_arena.agent_spans.data());
+    CHECK(first.live_volumes.data() != master_live.data());
+    CHECK(first.max_volumes.data() != master_max.data());
+    CHECK(&first.queue_volumes[0] != &master_queue[0]);
+    CHECK(&first.completed != &master_completed);
+    CHECK(&first.teleported != &master_teleported);
+    CHECK(second.pool.pos_meters.data() != master_pool.pos_meters.data());
+    CHECK(second.pool.velocity_mps.data() != master_pool.velocity_mps.data());
+    CHECK(second.pool.inv_edge_length_m.data() != master_pool.inv_edge_length_m.data());
+    CHECK(second.pool.current_edge.data() != master_pool.current_edge.data());
+    CHECK(second.pool.route_progress_idx.data() != master_pool.route_progress_idx.data());
+    CHECK(second.pool.edge_enter_time_sec.data() != master_pool.edge_enter_time_sec.data());
+    CHECK(second.pool.waypoints.data() != master_pool.waypoints.data());
+    CHECK(second.pool.total_waypoints.data() != master_pool.total_waypoints.data());
+    CHECK(second.pool.next_waypoint_idx.data() != master_pool.next_waypoint_idx.data());
+    CHECK(second.pool.status.data() != master_pool.status.data());
+    CHECK(second.pool.is_waiting_route.data() != master_pool.is_waiting_route.data());
+    CHECK(second.pool.in_queue.data() != master_pool.in_queue.data());
+    CHECK(second.pool.route_epoch.data() != master_pool.route_epoch.data());
+    CHECK(second.pool.home_edge.data() != master_pool.home_edge.data());
+    CHECK(second.pool.work_edge.data() != master_pool.work_edge.data());
+    CHECK(second.pool.population_type.data() != master_pool.population_type.data());
+    CHECK(second.pool.schedule_offset_sec.data() != master_pool.schedule_offset_sec.data());
+    CHECK(second.pool.spillback_start_time_sec.data() != master_pool.spillback_start_time_sec.data());
+    CHECK(second.pool.virtual_buffer_entry_time_sec.data() != master_pool.virtual_buffer_entry_time_sec.data());
+    CHECK(second.pool.virtual_buffer_edges_count.data() != master_pool.virtual_buffer_edges_count.data());
+    CHECK(&second.pool.spillback_wait_queue != &master_pool.spillback_wait_queue);
+    CHECK(&second.pool.virtual_buffer_queue != &master_pool.virtual_buffer_queue);
+    CHECK(&second.pool.transition_queue != &master_pool.transition_queue);
+    CHECK(second.arena.flat_edges.data() != master_arena.flat_edges.data());
+    CHECK(second.arena.flat_etas_sec.data() != master_arena.flat_etas_sec.data());
+    CHECK(second.arena.flat_exit_sec.data() != master_arena.flat_exit_sec.data());
+    CHECK(second.arena.agent_spans.data() != master_arena.agent_spans.data());
+    CHECK(second.live_volumes.data() != master_live.data());
+    CHECK(second.max_volumes.data() != master_max.data());
+    CHECK(&second.queue_volumes[0] != &master_queue[0]);
+    CHECK(&second.completed != &master_completed);
+    CHECK(&second.teleported != &master_teleported);
+    CHECK(second.edge_lengths == master_context.edge_lengths_m);
+    CHECK(second.static_weights == master_context.static_weights);
+    CHECK(second.edge_attributes == master_context.edge_attributes);
+    CHECK(second.k_magic == master_context.k_magic);
+
+    auto first_context = first.Context();
+    auto second_context = second.Context();
+    CHECK(first_context.live_volumes == first.live_volumes.data());
+    CHECK(first_context.max_volumes == first.max_volumes.data());
+    CHECK(first_context.queue_volumes == first.queue_volumes);
+    CHECK(first_context.completed_agents_out == &first.completed);
+    CHECK(first_context.teleported_jam_count_out == &first.teleported);
+    CHECK(second_context.live_volumes == second.live_volumes.data());
+    CHECK(second_context.max_volumes == second.max_volumes.data());
+    CHECK(second_context.queue_volumes == second.queue_volumes);
+    CHECK(second_context.completed_agents_out == &second.completed);
+    CHECK(second_context.teleported_jam_count_out == &second.teleported);
+    first_system.AdvanceKinematics(0.1f, first_context);
+    first_system.ProcessTransitions(first_context);
+    second_system.AdvanceKinematics(0.1f, second_context);
+    second_system.ProcessTransitions(second_context);
+
+    CHECK(first.pool.pos_meters == second.pool.pos_meters);
+    CHECK(first.pool.velocity_mps == second.pool.velocity_mps);
+    CHECK(first.pool.inv_edge_length_m == second.pool.inv_edge_length_m);
+    CHECK(first.pool.current_edge == second.pool.current_edge);
+    CHECK(first.pool.route_progress_idx == second.pool.route_progress_idx);
+    CHECK(first.pool.edge_enter_time_sec == second.pool.edge_enter_time_sec);
+    CHECK(first.pool.waypoints == second.pool.waypoints);
+    CHECK(first.pool.total_waypoints == second.pool.total_waypoints);
+    CHECK(first.pool.next_waypoint_idx == second.pool.next_waypoint_idx);
+    CHECK(first.pool.status == second.pool.status);
+    CHECK(first.pool.is_waiting_route == second.pool.is_waiting_route);
+    CHECK(first.pool.in_queue == second.pool.in_queue);
+    CHECK(first.pool.route_epoch == second.pool.route_epoch);
+    CHECK(first.pool.home_edge == second.pool.home_edge);
+    CHECK(first.pool.work_edge == second.pool.work_edge);
+    CHECK(first.pool.population_type == second.pool.population_type);
+    CHECK(first.pool.schedule_offset_sec == second.pool.schedule_offset_sec);
+    CHECK(first.pool.spillback_start_time_sec == second.pool.spillback_start_time_sec);
+    CHECK(first.pool.virtual_buffer_entry_time_sec == second.pool.virtual_buffer_entry_time_sec);
+    CHECK(first.pool.virtual_buffer_edges_count == second.pool.virtual_buffer_edges_count);
+    CHECK(first.pool.spillback_wait_queue == second.pool.spillback_wait_queue);
+    CHECK(first.pool.virtual_buffer_queue == second.pool.virtual_buffer_queue);
+    CHECK(first.pool.transition_queue == second.pool.transition_queue);
+    CHECK(first.arena.flat_edges == second.arena.flat_edges);
+    CHECK(first.arena.flat_etas_sec == second.arena.flat_etas_sec);
+    CHECK(first.arena.flat_exit_sec == second.arena.flat_exit_sec);
+    REQUIRE(first.arena.agent_spans.size() == second.arena.agent_spans.size());
+    for (size_t i = 0; i < first.arena.agent_spans.size(); ++i) {
+        CHECK(first.arena.agent_spans[i].offset == second.arena.agent_spans[i].offset);
+        CHECK(first.arena.agent_spans[i].length == second.arena.agent_spans[i].length);
+        CHECK(first.arena.agent_spans[i].capacity == second.arena.agent_spans[i].capacity);
+    }
+    CHECK(first.live_volumes == second.live_volumes);
+    CHECK(first.max_volumes == second.max_volumes);
+    CHECK(first.queue_volumes[0].load(std::memory_order_relaxed) ==
+          second.queue_volumes[0].load(std::memory_order_relaxed));
+    CHECK(first.completed == second.completed);
+    CHECK(first.teleported == second.teleported);
+
+    CHECK(first.pool.status[0] == AgentStatus::INACTIVE);
+    CHECK(first.completed == std::vector<uint32_t>{0});
+    CHECK(first.live_volumes[0] == 0);
+    CHECK(first.pool.transition_queue == std::vector<uint32_t>{0});
+    CHECK(first.completed.data() != second.completed.data());
+    CHECK(first.pool.transition_queue.data() != second.pool.transition_queue.data());
+    CHECK(first.pool.status[0] == second.pool.status[0]);
+
+    CHECK(master_pool.pos_meters == initial_pool.pos_meters);
+    CHECK(master_pool.velocity_mps == initial_pool.velocity_mps);
+    CHECK(master_pool.inv_edge_length_m == initial_pool.inv_edge_length_m);
+    CHECK(master_pool.current_edge == initial_pool.current_edge);
+    CHECK(master_pool.route_progress_idx == initial_pool.route_progress_idx);
+    CHECK(master_pool.edge_enter_time_sec == initial_pool.edge_enter_time_sec);
+    CHECK(master_pool.waypoints == initial_pool.waypoints);
+    CHECK(master_pool.total_waypoints == initial_pool.total_waypoints);
+    CHECK(master_pool.next_waypoint_idx == initial_pool.next_waypoint_idx);
+    CHECK(master_pool.status == initial_pool.status);
+    CHECK(master_pool.is_waiting_route == initial_pool.is_waiting_route);
+    CHECK(master_pool.in_queue == initial_pool.in_queue);
+    CHECK(master_pool.route_epoch == initial_pool.route_epoch);
+    CHECK(master_pool.home_edge == initial_pool.home_edge);
+    CHECK(master_pool.work_edge == initial_pool.work_edge);
+    CHECK(master_pool.population_type == initial_pool.population_type);
+    CHECK(master_pool.schedule_offset_sec == initial_pool.schedule_offset_sec);
+    CHECK(master_pool.spillback_start_time_sec == initial_pool.spillback_start_time_sec);
+    CHECK(master_pool.virtual_buffer_entry_time_sec == initial_pool.virtual_buffer_entry_time_sec);
+    CHECK(master_pool.virtual_buffer_edges_count == initial_pool.virtual_buffer_edges_count);
+    CHECK(master_pool.spillback_wait_queue == initial_pool.spillback_wait_queue);
+    CHECK(master_pool.virtual_buffer_queue == initial_pool.virtual_buffer_queue);
+    CHECK(master_pool.transition_queue == initial_pool.transition_queue);
+    CHECK(master_arena.flat_edges == initial_arena.flat_edges);
+    CHECK(master_arena.flat_etas_sec == initial_arena.flat_etas_sec);
+    CHECK(master_arena.flat_exit_sec == initial_arena.flat_exit_sec);
+    REQUIRE(master_arena.agent_spans.size() == initial_arena.agent_spans.size());
+    for (size_t i = 0; i < master_arena.agent_spans.size(); ++i) {
+        CHECK(master_arena.agent_spans[i].offset == initial_arena.agent_spans[i].offset);
+        CHECK(master_arena.agent_spans[i].length == initial_arena.agent_spans[i].length);
+        CHECK(master_arena.agent_spans[i].capacity == initial_arena.agent_spans[i].capacity);
+    }
+    CHECK(master_live == initial_live);
+    CHECK(master_max == initial_max);
+    CHECK(master_queue[0].load(std::memory_order_relaxed) == initial_queue);
+    CHECK(master_completed == initial_completed);
+    CHECK(master_teleported == initial_teleported);
+    CHECK(master_context.live_volumes == master_live.data());
+    CHECK(master_context.max_volumes == master_max.data());
+    CHECK(master_context.queue_volumes == master_queue);
+    CHECK(master_context.completed_agents_out == &master_completed);
+    CHECK(master_context.teleported_jam_count_out == &master_teleported);
 }
 
 int main(int argc, char** argv) {

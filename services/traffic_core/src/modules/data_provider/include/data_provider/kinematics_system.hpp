@@ -9,6 +9,9 @@
 #include <limits>
 #include <vector>
 #include <unordered_map>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include "agent_pool.hpp"
 #include "common/graph_types.hpp"
@@ -588,6 +591,12 @@ private:
   }
 
 public:
+  const StrictFifoGeometry* TakeStrictGeomIfValid() noexcept {
+    if (!last_strict_geom_valid_) return nullptr;
+    last_strict_geom_valid_ = false;
+    return last_strict_geom_ptr_;
+  }
+
   void ApplyStrictV2Finish(uint32_t id, EdgeID origin, const PhysicsContext &ctx) {
     StrictFifoGeometry geometry;
     if (!geometry.Build(pool_, ctx.edge_count)) {
@@ -623,12 +632,68 @@ public:
   }
 
 private:
+  const StrictFifoGeometry* last_strict_geom_ptr_ = nullptr;
+  bool last_strict_geom_valid_ = false;
   [[nodiscard]] bool AdvanceStrict(float dt, const PhysicsContext &ctx) {
     if (!std::isfinite(dt) || dt < 0.0f || !pool_.transition_queue.empty()) return false;
-    const auto& snapshot = CheckStrictSnapshot(ctx);
-    if (!snapshot.valid) return false;
+    static const bool fast_val_kin = []() {
+      const char* env = std::getenv("TRAFFIC_FAST_VALIDATE");
+      return env && env[0] == '1' && env[1] == '\0';
+    }();
+    static thread_local StrictFifoGeometry fast_geom;
+    const StrictFifoGeometry* geom_ptr = nullptr;
+    if (fast_val_kin && ctx.active_agents != nullptr) {
+      if (!fast_geom.Build(pool_, ctx.edge_count, *ctx.active_agents)) return false;
+      geom_ptr = &fast_geom;
+    } else {
+      const auto& snapshot = CheckStrictSnapshot(ctx);
+      if (!snapshot.valid) return false;
+      geom_ptr = &snapshot.geometry;
+    }
+    last_strict_geom_ptr_ = geom_ptr;
+    last_strict_geom_valid_ = true;
     pool_.transition_queue.reserve(std::min<std::size_t>(pool_.Size(), ctx.edge_count));
-    const auto &geometry = snapshot.geometry;
+    const auto &geometry = *geom_ptr;
+#ifdef _OPENMP
+    const int max_t = std::max(1, omp_get_max_threads());
+    static std::vector<std::vector<uint32_t>> thr_tq;
+    if (static_cast<int>(thr_tq.size()) < max_t) thr_tq.resize(static_cast<size_t>(max_t));
+    for (int t = 0; t < max_t; ++t) thr_tq[static_cast<size_t>(t)].clear();
+    #pragma omp parallel if(ctx.edge_count >= 4096)
+    {
+      const int tid = omp_get_thread_num();
+      auto &local_tq = thr_tq[static_cast<size_t>(tid) % thr_tq.size()];
+      #pragma omp for schedule(static) nowait
+      for (EdgeID edge = 0; edge < ctx.edge_count; ++edge) {
+        if (geometry.head[edge] == StrictFifoGeometry::kNone) continue;
+        const float length = StrictLength(edge, ctx);
+        const float speed = ComputeEdgeEntrySpeed(edge, ctx, length);
+        uint32_t leader = StrictFifoGeometry::kNone;
+        for (uint32_t id = geometry.head[edge]; id != StrictFifoGeometry::kNone;
+             id = geometry.next[id]) {
+          const auto status = pool_.status[id];
+          const bool at_front = leader == StrictFifoGeometry::kNone;
+          const float before = pool_.pos_meters[id];
+          const float desired = before + dt * speed;
+          const float limit = at_front ? length : StrictFifoGeometry::Behind(pool_.pos_meters[leader]);
+          float after = std::max(before, std::min(desired, limit));
+          if (at_front && IsAtEdgeBoundary(after, length)) after = std::max(before, length);
+          pool_.pos_meters[id] = after;
+          const bool stops = after >= limit && (at_front || pool_.velocity_mps[leader] == 0.0f);
+          pool_.velocity_mps[id] = stops ? 0.0f : speed;
+          if (status == AgentStatus::ACTIVE_FREE_FLOW)
+            SetPhysicalQueue(id, edge, !at_front && stops, ctx);
+          if (at_front && status != AgentStatus::CAP_HOLD && IsAtEdgeBoundary(after, length))
+            local_tq.push_back(id);
+          leader = id;
+        }
+      }
+    }
+    for (int t = 0; t < max_t; ++t) {
+      const auto &ltq = thr_tq[static_cast<size_t>(t)];
+      pool_.transition_queue.insert(pool_.transition_queue.end(), ltq.begin(), ltq.end());
+    }
+#else
     for (EdgeID edge = 0; edge < ctx.edge_count; ++edge) {
       if (geometry.head[edge] == StrictFifoGeometry::kNone) continue;
       const float length = StrictLength(edge, ctx);
@@ -655,6 +720,7 @@ private:
         leader = id;
       }
     }
+#endif
     return true;
   }
 

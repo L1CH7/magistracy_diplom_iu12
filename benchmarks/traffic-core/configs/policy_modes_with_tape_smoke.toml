@@ -1,0 +1,57 @@
+[experiment]
+name = "traffic_policy_modes_with_tape_smoke"
+root = "../../.."
+binary = "services/traffic_core/build/simulation_benchmark"
+output_dir = "/var/tmp/scratch/aa0a7471-policy-smoke-20261121"
+repeats = 1
+
+[defaults]
+data = "/var/tmp/scratch/aa0a7471/oracle-data-assembled-01"
+agents = 1000
+asf = 1
+accel = 30.0
+duration = 300
+dt = 5.0
+affinity_sim = 1
+use_affinity = true
+chaos = 0
+wp_dist = [1.0]
+seed = 12648430
+forecast_mode = "rolling_edge_occupancy"
+
+[[runs]]
+name = "td_alt_record"
+groups = ["record", "producer", "tape", "smoke"]
+policy = "td_alt"
+demand_mode = "record"
+demand_tape = "/var/tmp/scratch/aa0a7471-policy-smoke-20261121/demand.tape"
+
+[[runs]]
+name = "oracle_ue_fixed_replay"
+groups = ["replay", "ue", "tape", "smoke"]
+policy = "oracle_ue"
+demand_mode = "fixed_replay"
+demand_tape = "/var/tmp/scratch/aa0a7471-policy-smoke-20261121/demand.tape"
+depends_on = "td_alt_record"
+demand_tape_hash_from = "td_alt_record"
+
+[[runs]]
+name = "oracle_so_fixed_replay"
+groups = ["replay", "so", "tape", "smoke"]
+policy = "oracle_so"
+demand_mode = "fixed_replay"
+demand_tape = "/var/tmp/scratch/aa0a7471-policy-smoke-20261121/demand.tape"
+depends_on = "td_alt_record"
+demand_tape_hash_from = "td_alt_record"
+
+[[runs]]
+name = "oracle_ue_closed_loop"
+groups = ["closed_loop", "ue", "smoke"]
+policy = "oracle_ue"
+demand_mode = "closed_loop"
+
+[[runs]]
+name = "oracle_so_closed_loop"
+groups = ["closed_loop", "so", "smoke"]
+policy = "oracle_so"
+demand_mode = "closed_loop"

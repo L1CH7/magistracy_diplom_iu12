@@ -1,0 +1,41 @@
+[experiment]
+name = "traffic_policy_modes_closed_loop"
+# Отдельный сценарий; старый oracle_compare.toml не изменяется.
+root = "../../.."
+binary = "services/traffic_core/build/simulation_benchmark"
+output_dir = "benchmarks/traffic-core/results/policy_modes_closed_loop"
+repeats = 1
+
+[defaults]
+data = "/app/data"
+agents = 100000
+asf = 1
+accel = 1000.0
+duration = 86400
+dt = 5.0
+affinity_sim = 1
+use_affinity = true
+chaos = 0
+wp_dist = [1.0]
+demand_mode = "closed_loop"
+
+[[runs]]
+name = "td_alt_closed_loop"
+groups = ["baseline", "td_alt", "closed_loop"]
+policy = "td_alt"
+forecast_mode = "rolling_edge_occupancy"
+
+[[runs]]
+name = "oracle_ue_closed_loop"
+groups = ["oracle", "ue", "closed_loop"]
+policy = "oracle_ue"
+forecast_mode = "rolling_edge_occupancy"
+
+[[runs]]
+name = "oracle_so_closed_loop"
+groups = ["oracle", "so", "closed_loop"]
+policy = "oracle_so"
+forecast_mode = "rolling_edge_occupancy"
+
+# Fixed replay (TD-ALT tape producer -> UE/SO consumers) намеренно отсутствует:
+# runner отклоняет demand_mode = "fixed_replay", пока core не добавит immutable tape loader.

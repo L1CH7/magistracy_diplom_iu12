@@ -1,0 +1,30 @@
+[experiment]
+name = "oracle_so_vs_ue_daily"
+root = "../../.."
+binary = "services/traffic_core/build/simulation_benchmark"
+output_dir = "benchmarks/traffic-core/results/oracle_compare_daily"
+repeats = 1
+
+[defaults]
+data = "/app/data"
+agents = 100000
+asf = 1
+accel = 1000.0
+duration = 86400
+dt = 5.0
+affinity_sim = 1
+use_affinity = true
+chaos = 0
+wp_dist = [1.0]
+
+[[runs]]
+name = "oracle_so"
+groups = ["oracle", "comparison"]
+policy = "so"
+
+[[runs]]
+name = "oracle_ue"
+groups = ["oracle", "comparison"]
+policy = "ue"
+
+

@@ -1,0 +1,57 @@
+[experiment]
+name = "traffic_policy_modes_with_tape"
+root = "../../.."
+binary = "services/traffic_core/build/simulation_benchmark"
+output_dir = "benchmarks/traffic-core/results/policy_modes_with_tape"
+repeats = 1
+
+[defaults]
+data = "/app/data"
+agents = 100000
+asf = 1
+accel = 1000.0
+duration = 86400
+dt = 5.0
+affinity_sim = 1
+use_affinity = true
+chaos = 0
+wp_dist = [1.0]
+seed = 12648430
+forecast_mode = "rolling_edge_occupancy"
+
+[[runs]]
+name = "td_alt_record"
+groups = ["record", "producer", "tape"]
+policy = "td_alt"
+demand_mode = "record"
+demand_tape = "benchmarks/traffic-core/results/policy_modes_with_tape/demand.tape"
+
+[[runs]]
+name = "oracle_ue_fixed_replay"
+groups = ["replay", "ue", "tape"]
+policy = "oracle_ue"
+demand_mode = "fixed_replay"
+demand_tape = "benchmarks/traffic-core/results/policy_modes_with_tape/demand.tape"
+depends_on = "td_alt_record"
+demand_tape_hash_from = "td_alt_record"
+
+[[runs]]
+name = "oracle_so_fixed_replay"
+groups = ["replay", "so", "tape"]
+policy = "oracle_so"
+demand_mode = "fixed_replay"
+demand_tape = "benchmarks/traffic-core/results/policy_modes_with_tape/demand.tape"
+depends_on = "td_alt_record"
+demand_tape_hash_from = "td_alt_record"
+
+[[runs]]
+name = "oracle_ue_closed_loop"
+groups = ["closed_loop", "ue"]
+policy = "oracle_ue"
+demand_mode = "closed_loop"
+
+[[runs]]
+name = "oracle_so_closed_loop"
+groups = ["closed_loop", "so"]
+policy = "oracle_so"
+demand_mode = "closed_loop"

@@ -85,7 +85,15 @@ BenchResult RunTestProtected(const std::string& name,
                 auto start = std::chrono::high_resolution_clock::now();
                 for (size_t i = 0; i < tasks.size(); ++i) {
                     g_current_route_idx = i;
-                    auto route_res = router_instance.template Route<false, true>(tasks[i].source, tasks[i].target);
+                    auto route_res = [&]() {
+                        if constexpr (requires {
+                            router_instance.template RouteFreeFlow<true>(tasks[i].source, tasks[i].target);
+                        }) {
+                            return router_instance.template RouteFreeFlow<true>(tasks[i].source, tasks[i].target);
+                        } else {
+                            return router_instance.template Route<false, true>(tasks[i].source, tasks[i].target);
+                        }
+                    }();
                     
                     total_iters += route_res.visited_nodes_count;
                     if (baseline_results) {
@@ -176,7 +184,7 @@ int main(int argc, char** argv) {
     if (!baseline_bench.crashed && !baseline_bench.failed) {
         TdAltRouter<router::PriorityQueue> bl_router(view, num_nodes);
         if (landmarks) bl_router.get_heuristic().set_landmarks((const EdgeWeight*)landmarks);
-        for(const auto& t : tasks) baseline_res.push_back(bl_router.Route<false, true>(t.source, t.target));
+        for(const auto& t : tasks) baseline_res.push_back(bl_router.RouteFreeFlow<true>(t.source, t.target));
     }
 
     std::vector<BenchResult> results;
