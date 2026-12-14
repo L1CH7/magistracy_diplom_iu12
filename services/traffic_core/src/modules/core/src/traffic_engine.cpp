@@ -8184,6 +8184,15 @@ void TrafficEngine::GuidedPibtYieldOnS1(
     uint8_t status = 0; // 0=skip/unhandled, 1=dijkstra_ok, 2=need_seq_1hop, 3=no_free_exit
     std::vector<traffic::EdgeID> new_route;
   };
+  struct PibtFailCache {
+    uint32_t cur_e = UINT32_MAX;
+    uint32_t orig_next = UINT32_MAX;
+    uint32_t dest = UINT32_MAX;
+    uint64_t free_mask = 0;
+    double last_fail_sec = -1e9;
+  };
+  static std::vector<PibtFailCache> pibt_fail_cache;
+  if (pibt_fail_cache.size() < pool.Size()) pibt_fail_cache.resize(pool.Size());
   static std::vector<Pibt1HopRes> pibt_res;
   if (static_cast<int>(pibt_res.size()) < n_q) pibt_res.resize(static_cast<size_t>(n_q));
   #pragma omp parallel if(n_q >= 8)
@@ -8226,6 +8235,20 @@ void TrafficEngine::GuidedPibtYieldOnS1(
       }
       const uint32_t beg = ctx.graph_view->row_ptr[cur_e];
       const uint32_t end = ctx.graph_view->row_ptr[cur_e + 1];
+      uint64_t free_mask = 0;
+      for (uint32_t k = beg; k < end && (k - beg) < 64u; ++k) {
+        const uint32_t v = ctx.graph_view->col_ind[k];
+        if (v >= n_edges || v == orig_next || v == ctx.cap_hold_edge_id) continue;
+        const uint32_t cap_v = (v < edge_gate_capacities_.size()) ? edge_gate_capacities_[v] : 1U;
+        if (ctx.live_volumes[v] < cap_v && snap.geometry.CanEnter(pool, v, ctx.live_volumes[v], cap_v, UINT32_MAX)) {
+          free_mask |= (1ULL << (k - beg));
+        }
+      }
+      auto& fc = pibt_fail_cache[id];
+      if (fc.cur_e == cur_e && fc.orig_next == orig_next && fc.dest == route.back() &&
+          fc.free_mask == free_mask && (ctx.current_time_sec - fc.last_fail_sec) < 30.0) {
+        continue;
+      }
       bool had_free = false;
       bool done = false;
       for (uint32_t k = beg; k < end; ++k) {
@@ -8286,7 +8309,7 @@ void TrafficEngine::GuidedPibtYieldOnS1(
               const int tid_p = omp_get_thread_num();
               auto& ws_p = g_online_dual.cch_wss[static_cast<size_t>(tid_p) % g_online_dual.cch_wss.size()];
               t_detour.clear();
-              if (g_online_dual.cch_router.QueryPath(ws_p, v, route.back(), t_detour) &&
+              if (g_online_dual.cch_router.QueryPath(ws_p, v, route.back(), t_detour) < traffic::router::CchElimTreeRouter::kInfDist &&
                   !t_detour.empty() && t_detour.front() == v && t_detour.back() == route.back() &&
                   1 + t_detour.size() <= TRAFFIC_MAX_ROUTE_PATH) {
                 bool valid_cch = true;
@@ -8304,9 +8327,7 @@ void TrafficEngine::GuidedPibtYieldOnS1(
                 }
               }
             }
-            res.status = 2; // need sequential oracle_fallback_via
-            done = true;
-            break;
+            continue;
           }
           t_detour.clear();
           for (uint32_t cur = hit_edge; cur != UINT32_MAX; cur = t_parent_edge[cur]) t_detour.push_back(cur);
@@ -8327,7 +8348,7 @@ void TrafficEngine::GuidedPibtYieldOnS1(
           break;
         }
       }
-      if (!done && !had_free) res.status = 3;
+      if (!done) res.status = had_free ? 2 : 3;
     }
   }
   static thread_local std::vector<uint32_t> pibt_dummy_etas;
@@ -8363,7 +8384,7 @@ void TrafficEngine::GuidedPibtYieldOnS1(
       static thread_local std::vector<traffic::EdgeID> fb_path;
       fb_path.clear();
       if (g_online_dual.cch_built && !g_online_dual.cch_wss.empty()) {
-        if (!g_online_dual.cch_router.QueryPath(g_online_dual.cch_wss[0], via_edge, t_route.back(), fb_path) ||
+        if (g_online_dual.cch_router.QueryPath(g_online_dual.cch_wss[0], via_edge, t_route.back(), fb_path) >= traffic::router::CchElimTreeRouter::kInfDist ||
             fb_path.empty() || fb_path.front() != via_edge || fb_path.back() != t_route.back()) {
           return false;
         }
@@ -8536,6 +8557,7 @@ void TrafficEngine::GuidedPibtYieldOnS1(
       if (!pushed_2hop) {
         ++g_yield_no_free_exit;
         g_b3_xray.OnYieldNoFree(id, end - beg, in_cyc);
+        pibt_fail_cache[id] = {cur_e, orig_next, route.back(), 0ULL, ctx.current_time_sec};
         static const bool b3_ynf_en = []() {
           const char* s = std::getenv("TRAFFIC_B3_YNOFREE_BARRIER");
           return s && std::atoi(s) == 1;
@@ -8548,6 +8570,16 @@ void TrafficEngine::GuidedPibtYieldOnS1(
       continue;
     }
 
+    uint64_t fail_mask = 0;
+    for (uint32_t k = beg; k < end && (k - beg) < 64u; ++k) {
+      const uint32_t v = ctx.graph_view->col_ind[k];
+      if (v >= n_edges || v == orig_next || v == ctx.cap_hold_edge_id) continue;
+      const uint32_t cap_v = (v < edge_gate_capacities_.size()) ? edge_gate_capacities_[v] : 1U;
+      if (ctx.live_volumes[v] < cap_v && snap.geometry.CanEnter(pool, v, ctx.live_volumes[v], cap_v, UINT32_MAX)) {
+        fail_mask |= (1ULL << (k - beg));
+      }
+    }
+    pibt_fail_cache[id] = {cur_e, orig_next, route.back(), fail_mask, ctx.current_time_sec};
     ++g_yield_no_merge;
   }
 }
